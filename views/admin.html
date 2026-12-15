@@ -61,6 +61,42 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 .sum{margin-top:14px;font-weight:700}
 .sample{margin:8px 0 0;padding:0;list-style:none;font-size:13px;color:var(--muted)}
 .sample li{padding:5px 0;border-bottom:1px solid var(--line)}
+/* التخطيط: قائمة جانبية للأقسام */
+.wrap{max-width:1100px}
+.shell{display:grid;grid-template-columns:230px minmax(0,1fr);gap:18px;align-items:start}
+.side{position:sticky;top:16px;background:var(--card);border:1px solid var(--line);border-radius:16px;padding:12px;display:flex;flex-direction:column;gap:14px}
+.side nav{display:flex;flex-direction:column;gap:6px}
+.nav{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;text-align:start;border:0;background:transparent;color:var(--text);font:inherit;font-weight:500;padding:11px 12px;border-radius:12px;cursor:pointer}
+.nav:hover{background:var(--soft)}
+.nav.on{background:var(--primary);color:var(--primary-t);font-weight:700}
+.nb{min-width:22px;text-align:center;background:var(--err);color:#fff;font-size:12px;padding:1px 7px;border-radius:20px}
+.side-foot{display:flex;flex-direction:column;gap:8px;border-top:1px solid var(--line);padding-top:12px}
+.menu,.ovl{display:none}
+.main{min-width:0}
+@media (max-width:820px){
+  .shell{grid-template-columns:1fr}
+  .menu{display:inline-block}
+  .side{position:fixed;top:0;bottom:0;inset-inline-start:0;width:min(280px,82vw);z-index:30;border-radius:0 18px 18px 0;transform:translateX(100%);transition:transform .22s;padding-top:calc(16px + env(safe-area-inset-top,0px));overflow:auto}
+  .side.open{transform:none}
+  .ovl.open{display:block;position:fixed;inset:0;background:rgba(0,0,0,.5);z-index:20}
+}
+/* بطاقات الاستيراد */
+.imp{background:var(--card);border:1px solid var(--line);border-radius:16px;padding:14px;margin-bottom:12px}
+.imp-h{display:flex;align-items:flex-start;justify-content:space-between;gap:10px;flex-wrap:wrap}
+.imp-t{font-weight:700;word-break:break-word}
+.imp-m{color:var(--muted);font-size:13px;margin-top:2px}
+.imp-c{margin-top:8px;font-size:14px}
+.st{display:inline-block;font-size:12px;font-weight:700;padding:2px 10px;border-radius:20px;background:var(--soft);color:var(--primary)}
+.st.pending{background:#fff4d6;color:#8a5a00}
+.st.approved{background:#dff5e8;color:var(--ok)}
+.st.rejected,.st.reverted{background:var(--errbg);color:var(--err)}
+@media (prefers-color-scheme:dark){.st.pending{background:#3d3210;color:#f5c451}.st.approved{background:#14352a}}
+.imp-a{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+.imp-names{margin:10px 0 0;padding:0;list-style:none;font-size:13px;max-height:260px;overflow:auto;border-top:1px solid var(--line)}
+.imp-names li{padding:6px 0;border-bottom:1px solid var(--line)}
+.imp-names .p{direction:ltr;display:inline-block;color:var(--muted)}
+.badge.pend{background:#fff4d6;color:#8a5a00}
+@media (prefers-color-scheme:dark){.badge.pend{background:#3d3210;color:#f5c451}}
 </style>
 </head>
 <body>
@@ -80,14 +116,29 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 
 <!-- اللوحة -->
 <section id="panel" class="hide">
-  <div class="top">
-    <h1>⚙️ لوحة التحكم</h1>
-    <div style="display:flex;gap:8px">
-      <a class="btn ghost sm" href="/" style="text-decoration:none">الصفحة العامة</a>
+<div class="shell">
+  <aside class="side" id="side">
+    <nav>
+      <button class="nav on" data-view="contacts"><span>👥 جهات الاتصال</span></button>
+      <button class="nav" data-view="pending"><span>⏳ بانتظار الموافقة</span><b class="nb hide" id="nb-pending">0</b></button>
+      <button class="nav" data-view="history"><span>🕘 سجل الاستيرادات</span></button>
+    </nav>
+    <div class="side-foot">
+      <a class="btn ghost sm" href="/" style="text-decoration:none;text-align:center">الصفحة العامة</a>
       <button class="btn danger sm" id="logout">خروج</button>
+    </div>
+  </aside>
+  <div class="ovl" id="ovl"></div>
+  <main class="main">
+  <div class="top">
+    <div style="display:flex;align-items:center;gap:10px">
+      <button class="btn ghost sm menu" id="menu" aria-label="القائمة">☰</button>
+      <h1 id="vtitle">👥 جهات الاتصال</h1>
     </div>
   </div>
 
+  <!-- القسم: جهات الاتصال -->
+  <div id="view-contacts">
   <div class="stats">
     <div class="stat"><b id="s-total">0</b><span>جهة اتصال</span></div>
     <div class="stat"><b id="s-roles">0</b><span>منصب مختلف</span></div>
@@ -102,6 +153,33 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   </div>
   <div class="selbar"><label><input type="checkbox" class="chk" id="selall"> تحديد الكل</label><span id="count" style="margin-inline-start:auto"></span><button class="btn ghost sm hide" id="bulkhide">🙈 إخفاء المحدد</button><button class="btn ghost sm hide" id="bulkshow">👁 إظهار المحدد</button><button class="btn danger sm hide" id="bulk">🗑 حذف المحدد</button></div>
   <div id="list"></div>
+  </div>
+
+  <!-- القسم: بانتظار الموافقة -->
+  <div id="view-pending" class="hide">
+    <p class="hint">أسماء أرسلها الزوار عبر الاستيراد. لا تظهر لأحد حتى توافق عليها.</p>
+    <div class="selbar" id="pend-bar">
+      <label><input type="checkbox" class="chk" id="pend-all"> تحديد الكل</label>
+      <span id="pend-count" style="margin-inline-start:auto"></span>
+      <button class="btn sm hide" id="pend-ok">✅ موافقة على المحدد</button>
+      <button class="btn danger sm hide" id="pend-no">⛔ رفض وحذف المحدد</button>
+      <button class="btn ghost sm" id="appall">✅ موافقة على الكل</button>
+    </div>
+    <div id="pend-list"></div>
+  </div>
+
+  <!-- القسم: سجل الاستيرادات -->
+  <div id="view-history" class="hide">
+    <p class="hint">كل عملية استيراد في بطاقة مستقلة. «تراجع» يحذف الأسماء التي أضافتها تلك العملية فقط، ولا يمس بقية الأسماء.</p>
+    <div class="selbar" id="hist-bar">
+      <label><input type="checkbox" class="chk" id="hist-all"> تحديد كل المعتمد</label>
+      <span id="hist-count" style="margin-inline-start:auto"></span>
+      <button class="btn danger sm hide" id="hist-rv">↩️ تراجع وحذف المحدد</button>
+    </div>
+    <div id="hist-list"></div>
+  </div>
+  </main>
+</div>
 </section>
 </div>
 
@@ -119,7 +197,7 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 
 <dialog id="idlg">
   <h2 style="margin:0 0 4px;font-size:18px">📥 استيراد جهات اتصال</h2>
-  <p class="hint">Excel ‏(xlsx / xls) أو CSV أو VCF — يتم التعرف على الاسم والرقم والمنصب تلقائيًا، وتظهر الأسماء للجميع فورًا.</p>
+  <p class="hint">Excel ‏(xlsx / xls) أو CSV أو VCF — يتم التعرف على الاسم والرقم والمنصب تلقائيًا. استيراد المسؤول يُعتمد ويظهر للجميع فورًا، ويمكن التراجع عنه من «سجل الاستيرادات».</p>
   <label for="icc">رمز البلد للأرقام التي بلا رمز دولي</label>
   <select id="icc" dir="ltr"></select>
   <label class="drop" for="ifile">📂 اضغط لاختيار ملف</label>
@@ -129,6 +207,15 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   <div class="dlg-btns">
     <button class="btn hide" id="iok">إضافة</button>
     <button class="btn ghost" id="iclose">إغلاق</button>
+  </div>
+</dialog>
+
+<dialog id="cdlg">
+  <h2 id="ctitle" style="margin:0 0 6px;font-size:18px"></h2>
+  <p id="ctext" style="margin:0;color:var(--muted)"></p>
+  <div class="dlg-btns">
+    <button class="btn danger" id="cyes">تأكيد</button>
+    <button class="btn ghost" id="cno">إلغاء</button>
   </div>
 </dialog>
 
@@ -146,7 +233,7 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 <script>
 (function(){
   var $ = function(id){return document.getElementById(id)};
-  var KEY = '', data = [], editId = null, delId = null, sel = {}, shown = [];
+  var KEY = '', data = [], imports = [], isel = {}, editId = null, delId = null, sel = {}, shown = [], impName = '', confirmCb = null;
 
   function norm(s){
     return String(s||'').toLowerCase()
@@ -168,7 +255,9 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   }
 
   function loadAll(){
-    return api('GET','/api/admin/contacts').then(function(d){ data=d; render(); });
+    return Promise.all([api('GET','/api/admin/contacts'), api('GET','/api/admin/imports')]).then(function(r){
+      data=r[0]; imports=r[1]; render(); renderImports();
+    });
   }
 
   function stats(){
@@ -195,6 +284,7 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
       var nm=document.createElement('div'); nm.className='nm'; nm.textContent=c.name;
       var rl=document.createElement('div'); rl.className='rl'; rl.textContent=c.role||'';
       var ph=document.createElement('div'); ph.className='ph'; ph.textContent=c.phone;
+      if(c.pending){ row.classList.add('off'); var bp=document.createElement('span'); bp.className='badge pend'; bp.textContent='⏳ بانتظار الموافقة'; nm.appendChild(bp); }
       if(c.hidden){ row.classList.add('off'); var bg=document.createElement('span'); bg.className='badge'; bg.textContent='🙈 مخفي'; nm.appendChild(bg); }
       info.appendChild(nm); info.appendChild(rl); info.appendChild(ph);
       var acts=document.createElement('div'); acts.className='acts';
@@ -286,6 +376,143 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
     toast('تم تصدير '+data.length+' جهة اتصال ✓');
   };
 
+  /* ---------- الأقسام (القائمة الجانبية) ---------- */
+  var TITLES={contacts:'👥 جهات الاتصال',pending:'⏳ بانتظار الموافقة',history:'🕘 سجل الاستيرادات'};
+  function setView(v){
+    ['contacts','pending','history'].forEach(function(k){ $('view-'+k).classList.toggle('hide', k!==v); });
+    Array.prototype.forEach.call(document.querySelectorAll('.nav'), function(b){ b.classList.toggle('on', b.getAttribute('data-view')===v); });
+    $('vtitle').textContent=TITLES[v];
+    closeSide();
+    window.scrollTo(0,0);
+  }
+  function closeSide(){ $('side').classList.remove('open'); $('ovl').classList.remove('open'); }
+  Array.prototype.forEach.call(document.querySelectorAll('.nav'), function(b){ b.onclick=function(){ setView(b.getAttribute('data-view')); }; });
+  $('menu').onclick=function(){ $('side').classList.add('open'); $('ovl').classList.add('open'); };
+  $('ovl').onclick=closeSide;
+
+  /* ---------- مراجعة الاستيرادات (موافقة / رفض / تراجع) ---------- */
+  var ST={pending:'⏳ بانتظار الموافقة',approved:'✅ معتمد',rejected:'⛔ مرفوض',reverted:'↩️ تم التراجع عنه'};
+  function el(tag, cls, txt){ var e=document.createElement(tag); if(cls) e.className=cls; if(txt!=null) e.textContent=txt; return e; }
+  function fmt(d){ try{ return new Date(d).toLocaleString('ar-IQ-u-nu-latn',{dateStyle:'medium',timeStyle:'short'}); }catch(e){ return String(d); } }
+
+  function confirmBox(title, text, label, cb){
+    $('ctitle').textContent=title; $('ctext').textContent=text; $('cyes').textContent=label; confirmCb=cb; $('cdlg').showModal();
+  }
+  $('cno').onclick=function(){ $('cdlg').close(); };
+  $('cyes').onclick=function(){
+    var cb=confirmCb; confirmCb=null; if(!cb) return;
+    var b=$('cyes'); b.disabled=true;
+    Promise.resolve().then(cb).catch(function(e){ toast(e.message); }).then(function(){ b.disabled=false; $('cdlg').close(); });
+  };
+  function act(path, msg){
+    return api('POST', path).then(function(r){ toast(typeof msg==='function'?msg(r):msg); return loadAll(); });
+  }
+
+  function impCard(i){
+    var card=el('div','imp');
+    var h=el('div','imp-h'), left=el('div');
+    if(i.status==='pending' || i.status==='approved'){
+      var cb=el('input','chk'); cb.type='checkbox'; cb.checked=!!isel[i.id];
+      cb.onchange=function(){ if(cb.checked) isel[i.id]=1; else delete isel[i.id]; syncISel(); };
+      left.appendChild(cb);
+    }
+    left.style.cssText='display:flex;gap:10px;align-items:flex-start;min-width:0';
+    var info=el('div');
+    info.appendChild(el('div','imp-t','استيراد #'+i.id+(i.fileName?' — '+i.fileName:'')));
+    info.appendChild(el('div','imp-m',(i.source==='admin'?'🛡 المسؤول':'👤 زائر')+' • '+fmt(i.createdAt)));
+    left.appendChild(info);
+    h.appendChild(left); h.appendChild(el('span','st '+i.status, ST[i.status]||i.status));
+    card.appendChild(h);
+
+    var txt=i.added+' جهة اتصال'+(i.duplicates?' • '+i.duplicates+' مكررة تم تجاهلها':'')+(i.invalid?' • '+i.invalid+' غير صالحة':'');
+    if(i.status==='approved' && i.remaining!==i.added) txt+=' • المتبقي منها الآن '+i.remaining;
+    card.appendChild(el('div','imp-c',txt));
+
+    var acts=el('div','imp-a'), box=null;
+    if(i.remaining>0){
+      var bn=el('button','btn ghost sm','👁 عرض الأسماء');
+      bn.onclick=function(){
+        if(box){ box.remove(); box=null; bn.textContent='👁 عرض الأسماء'; return; }
+        bn.disabled=true;
+        api('GET','/api/admin/imports/'+i.id+'/contacts').then(function(list){
+          box=el('ul','imp-names');
+          list.forEach(function(c){
+            var li=el('li'); li.appendChild(el('b',null,c.name));
+            if(c.role) li.appendChild(el('span',null,' — '+c.role));
+            li.appendChild(document.createTextNode(' ')); li.appendChild(el('span','p',c.phone));
+            box.appendChild(li);
+          });
+          if(i.remaining>list.length) box.appendChild(el('li',null,'… ويوجد '+(i.remaining-list.length)+' اسم آخر'));
+          card.appendChild(box); bn.textContent='إخفاء الأسماء';
+        }).catch(function(e){ toast(e.message); }).then(function(){ bn.disabled=false; });
+      };
+      acts.appendChild(bn);
+    }
+    if(i.status==='pending'){
+      var ok=el('button','btn sm','✅ موافقة وإظهار للجميع');
+      ok.onclick=function(){ ok.disabled=true; act('/api/admin/imports/'+i.id+'/approve','تمت الموافقة، الأسماء ظاهرة للجميع الآن ✓').catch(function(e){ toast(e.message); ok.disabled=false; }); };
+      var no=el('button','btn danger sm','⛔ رفض');
+      no.onclick=function(){ confirmBox('رفض الاستيراد #'+i.id,'سيتم حذف '+i.remaining+' اسم أرسلها الزائر ولن تظهر لأحد.','رفض وحذف',function(){ return act('/api/admin/imports/'+i.id+'/reject',function(r){ return 'تم الرفض وحذف '+r.removed+' اسم'; }); }); };
+      acts.appendChild(ok); acts.appendChild(no);
+    } else if(i.status==='approved'){
+      var rv=el('button','btn danger sm','↩️ تراجع');
+      rv.onclick=function(){ confirmBox('التراجع عن الاستيراد #'+i.id,'سيتم حذف '+i.remaining+' اسم أضافها هذا الاستيراد فقط من الدليل، وبقية الأسماء لا تتأثر.','تراجع وحذف',function(){ return act('/api/admin/imports/'+i.id+'/revert',function(r){ return 'تم التراجع وحذف '+r.removed+' اسم'; }); }); };
+      acts.appendChild(rv);
+    }
+    if(acts.childNodes.length) card.appendChild(acts);
+    return card;
+  }
+
+  function renderImports(){
+    var pend=imports.filter(function(i){return i.status==='pending'}), hist=imports.filter(function(i){return i.status!=='pending'});
+    var nb=$('nb-pending'); nb.textContent=pend.length; nb.classList.toggle('hide', !pend.length);
+    $('appall').textContent='✅ موافقة على الكل ('+pend.length+')';
+    var alive={}; pend.concat(hist).forEach(function(i){ if(i.status==="pending"||i.status==="approved") alive[i.id]=1; });
+    Object.keys(isel).forEach(function(k){ if(!alive[k]) delete isel[k]; });
+    var pl=$('pend-list'), hl=$('hist-list'); pl.textContent=''; hl.textContent='';
+    if(!pend.length) pl.appendChild(el('div','empty','لا توجد استيرادات بانتظار الموافقة'));
+    pend.forEach(function(i){ pl.appendChild(impCard(i)); });
+    if(!hist.length) hl.appendChild(el('div','empty','لا توجد عمليات استيراد سابقة'));
+    hist.forEach(function(i){ hl.appendChild(impCard(i)); });
+    syncISel();
+  }
+
+  /* تحديد جماعي للاستيرادات: موافقة على جزء معين، أو رفض/تراجع عن عدة عمليات دفعة واحدة */
+  function idsOf(status){ return imports.filter(function(i){return i.status===status}).map(function(i){return i.id}); }
+  function chosen(ids){ return ids.filter(function(id){return isel[id]}); }
+  function syncISel(){
+    var p=idsOf('pending'), a=idsOf('approved'), sp=chosen(p), sa=chosen(a);
+    $('pend-bar').classList.toggle('hide', !p.length);
+    $('pend-count').textContent = sp.length ? 'المحدد: '+sp.length+' من '+p.length : 'بانتظار الموافقة: '+p.length;
+    $('pend-ok').classList.toggle('hide', !sp.length); $('pend-no').classList.toggle('hide', !sp.length);
+    $('pend-ok').textContent='✅ موافقة على المحدد ('+sp.length+')';
+    $('pend-no').textContent='⛔ رفض وحذف المحدد ('+sp.length+')';
+    $('pend-all').checked = p.length>0 && sp.length===p.length;
+    $('hist-bar').classList.toggle('hide', !a.length);
+    $('hist-count').textContent = sa.length ? 'المحدد: '+sa.length+' من '+a.length : 'معتمد: '+a.length;
+    $('hist-rv').classList.toggle('hide', !sa.length);
+    $('hist-rv').textContent='↩️ تراجع وحذف المحدد ('+sa.length+')';
+    $('hist-all').checked = a.length>0 && sa.length===a.length;
+  }
+  function toggleAll(status, on){ idsOf(status).forEach(function(id){ if(on) isel[id]=1; else delete isel[id]; }); renderImports(); }
+  $('pend-all').onchange=function(){ toggleAll('pending', this.checked); };
+  $('hist-all').onchange=function(){ toggleAll('approved', this.checked); };
+  function bulkImports(action, status, title, text, label, msg){
+    var ids=chosen(idsOf(status)); if(!ids.length) return;
+    confirmBox(title, text(ids.length), label, function(){
+      return api('POST','/api/admin/imports/bulk',{action:action, ids:ids}).then(function(r){
+        isel={}; toast(msg(r)); return loadAll();
+      });
+    });
+  }
+  $('pend-ok').onclick=function(){ bulkImports('approve','pending','الموافقة على المحدد',function(n){return 'ستظهر الأسماء في '+n+' عملية استيراد للجميع فورًا. بقية العمليات تبقى معلّقة.'},'موافقة على المحدد',function(r){return 'تمت الموافقة على '+r.done+' عملية ✓'+(r.skipped?' (تخطّي '+r.skipped+')':'')}); };
+  $('pend-no').onclick=function(){ bulkImports('reject','pending','رفض المحدد',function(n){return 'سيتم رفض '+n+' عملية استيراد وحذف كل الأسماء التي أرسلتها، ولن تظهر لأحد.'},'رفض وحذف',function(r){return 'تم رفض '+r.done+' عملية وحذف '+r.removed+' اسم'}); };
+  $('hist-rv').onclick=function(){ bulkImports('revert','approved','التراجع عن المحدد',function(n){return 'سيتم حذف الأسماء التي أضافتها '+n+' عملية استيراد من الدليل. بقية الأسماء لا تتأثر.'},'تراجع وحذف',function(r){return 'تم التراجع عن '+r.done+' عملية وحذف '+r.removed+' اسم'}); };
+  $('appall').onclick=function(){
+    var n=imports.filter(function(i){return i.status==='pending'}).length; if(!n) return;
+    confirmBox('الموافقة على الكل','ستظهر الأسماء في '+n+' عملية استيراد للجميع فورًا.','موافقة على الكل',function(){ return act('/api/admin/imports/approve-all',function(r){ return 'تمت الموافقة على '+r.approved+' عملية ✓'; }); });
+  };
+
   /* ---------- الاستيراد ---------- */
   var impRows=null, impList=null;
   ContactImport.fillCountries($('icc'));
@@ -310,16 +537,16 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   $('icc').onchange=previewImp;
   $('ifile').onchange=function(){
     var f=this.files[0]; this.value=''; if(!f) return;
-    resetImp(); imsg('جارٍ قراءة الملف…');
+    resetImp(); impName=f.name; imsg('جارٍ قراءة الملف…');
     ContactImport.parseFile(f).then(function(r){ impRows=r; previewImp(); })
       .catch(function(e){ resetImp(); imsg(e.message||'تعذّرت قراءة الملف','err'); });
   };
   $('iok').onclick=function(){
     if(!impList) return;
     var b=$('iok'); b.disabled=true; imsg('جارٍ الإضافة…');
-    ContactImport.upload('/api/admin/contacts/import', impList, {'x-admin-key':KEY}).then(function(r){
+    ContactImport.upload('/api/admin/contacts/import', impList, {'x-admin-key':KEY}, impName).then(function(r){
       resetImp(); b.disabled=false; loadAll();
-      imsg('تمت إضافة '+r.added+' جهة'+(r.duplicates?' • '+r.duplicates+' موجودة مسبقًا':'')+(r.invalid?' • '+r.invalid+' غير صالحة':'')+' ✓','ok');
+      imsg('تمت إضافة '+r.added+' جهة'+(r.duplicates?' • '+r.duplicates+' موجودة مسبقًا':'')+(r.invalid?' • '+r.invalid+' غير صالحة':'')+' ✓ — يمكنك التراجع عنها من «سجل الاستيرادات»','ok');
     }).catch(function(e){ b.disabled=false; imsg(e.message,'err'); });
   };
 

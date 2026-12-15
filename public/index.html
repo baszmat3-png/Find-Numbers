@@ -96,7 +96,7 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
 <section id="v-imp" class="hide">
   <div class="card">
     <h2 style="margin:0 0 6px;font-size:17px">📥 استيراد جهات اتصال من ملف</h2>
-    <p class="hint">الملفات المدعومة: Excel ‏(xlsx / xls) و CSV وبطاقات الاتصال VCF. يتعرف الموقع تلقائيًا على أعمدة الاسم والرقم والمنصب (إن وُجد)، وتُضاف الأسماء للجميع فورًا.</p>
+    <p class="hint">الملفات المدعومة: Excel ‏(xlsx / xls) و CSV وبطاقات الاتصال VCF. يتعرف الموقع تلقائيًا على أعمدة الاسم والرقم والمنصب (إن وُجد)، وتُرسل الأسماء لمراجعة المسؤول وتظهر للجميع بعد الموافقة عليها.</p>
     <label for="icc">رمز البلد للأرقام التي بلا رمز دولي</label>
     <select id="icc" dir="ltr" disabled style="opacity:1;appearance:none;-webkit-appearance:none"><option value="964" selected>🇮🇶 العراق (+964)</option></select>
     <label class="drop" for="file">📂 اضغط لاختيار ملف</label>
@@ -209,7 +209,7 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
   };
 
   /* ---------- الاستيراد ---------- */
-  var impRows = null;
+  var impRows = null, impName = '';
   function imsg(t, cls){ var m=$('imsg'); m.textContent=t||''; m.className='msg'+(cls?' '+cls:''); }
   function resetImport(){ impRows=null; $('ipreview').textContent=''; }
 
@@ -229,12 +229,14 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
     });
     box.appendChild(ul);
     if(over){ var w=document.createElement('div'); w.className='hint'; w.style.marginTop='8px'; w.textContent='الحد الأقصى 1000 جهة في المرة، سيُضاف أول 1000 فقط.'; box.appendChild(w); }
-    var b=document.createElement('button'); b.className='btn'; b.textContent='إضافة '+send.length+' جهة اتصال للجميع';
+    var b=document.createElement('button'); b.className='btn'; b.textContent='إرسال '+send.length+' جهة اتصال للمراجعة';
     b.onclick=function(){
-      b.disabled=true; imsg('جارٍ الإضافة…');
-      ContactImport.upload('/api/contacts/import', send).then(function(r){
+      b.disabled=true; imsg('جارٍ الإرسال…');
+      ContactImport.upload('/api/contacts/import', send, null, impName).then(function(r){
         resetImport(); load();
-        imsg('تمت إضافة '+r.added+' جهة اتصال'+(r.duplicates?' • '+r.duplicates+' موجودة مسبقًا':'')+(r.invalid?' • '+r.invalid+' غير صالحة':'')+' ✓','ok');
+        imsg(r.added
+          ? 'تم إرسال '+r.added+' جهة اتصال للمراجعة، وستظهر للجميع بعد موافقة المسؤول'+(r.duplicates?' • '+r.duplicates+' موجودة مسبقًا':'')+(r.invalid?' • '+r.invalid+' غير صالحة':'')+' ✓'
+          : 'كل الأسماء موجودة مسبقًا أو غير صالحة، لم يُرسل شيء','ok');
       }).catch(function(e){ b.disabled=false; imsg(e.message,'err'); });
     };
     box.appendChild(b);
@@ -242,7 +244,7 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
   $('icc').onchange = renderPreview;
   $('file').onchange = function(){
     var f=this.files[0]; this.value=''; if(!f) return;
-    resetImport(); imsg('جارٍ قراءة الملف…');
+    resetImport(); impName=f.name; imsg('جارٍ قراءة الملف…');
     ContactImport.parseFile(f).then(function(r){ impRows=r; renderPreview(); })
       .catch(function(e){ resetImport(); imsg(e.message||'تعذّرت قراءة الملف','err'); });
   };

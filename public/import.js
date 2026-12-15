@@ -279,10 +279,10 @@
     return { list: list, invalid: invalid, dup: dup };
   }
 
-  function upload(url, contacts, headers) {
+  function upload(url, contacts, headers, fileName) {
     var h = { 'Content-Type': 'application/json' };
     if (headers) Object.keys(headers).forEach(function (k) { h[k] = headers[k]; });
-    return fetch(url, { method: 'POST', headers: h, body: JSON.stringify({ contacts: contacts }) }).then(function (r) {
+    return fetch(url, { method: 'POST', headers: h, body: JSON.stringify({ contacts: contacts, fileName: fileName || '' }) }).then(function (r) {
       return r.json().catch(function () { return {}; }).then(function (j) {
         if (!r.ok) throw new Error(j.error || 'تعذّر الاستيراد');
         return j;
