@@ -92,11 +92,30 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 .st.rejected,.st.reverted{background:var(--errbg);color:var(--err)}
 @media (prefers-color-scheme:dark){.st.pending{background:#3d3210;color:#f5c451}.st.approved{background:#14352a}}
 .imp-a{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
-.imp-names{margin:10px 0 0;padding:0;list-style:none;font-size:13px;max-height:260px;overflow:auto;border-top:1px solid var(--line)}
-.imp-names li{padding:6px 0;border-bottom:1px solid var(--line)}
-.imp-names .p{direction:ltr;display:inline-block;color:var(--muted)}
+/* قائمة أسماء الاستيراد */
+.np{margin-top:14px;border:1px solid var(--line);border-radius:14px;overflow:hidden;background:var(--bg)}
+.np-bar{padding:10px;display:flex;flex-direction:column;gap:8px;background:var(--card);border-bottom:1px solid var(--line)}
+.np-q{margin:0;padding:9px 12px}
+.np-row{display:flex;align-items:center;gap:10px;font-size:13px;color:var(--muted)}
+.np-row label{display:flex;align-items:center;gap:8px;margin:0;font-size:14px;color:var(--text);cursor:pointer;font-weight:500}
+.np-row .chk,.nr .chk{width:20px;height:20px}
+.np-list{max-height:430px;overflow:auto;overscroll-behavior:contain}
+.nr{display:flex;align-items:center;gap:12px;padding:10px 12px;background:var(--card);border-bottom:1px solid var(--line);border-inline-start:4px solid transparent;cursor:pointer;transition:background .12s}
+.nr:last-child{border-bottom:0}
+.nr:hover{background:var(--soft)}
+.nr.on{background:var(--soft);border-inline-start-color:var(--primary)}
+.nr .av{width:38px;height:38px;font-size:15px}
+.nr-i{flex:1;min-width:0}
+.nr-n{font-weight:700;font-size:14.5px;line-height:1.45}
+.nr-r{color:var(--muted);font-size:12.5px;line-height:1.45;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+.nr-p{display:inline-block;direction:ltr;margin-top:4px;font-size:12.5px;color:var(--muted);background:var(--bg);border:1px solid var(--line);border-radius:20px;padding:1px 10px}
+
+.np-act{position:sticky;bottom:0;display:flex;gap:8px;flex-wrap:wrap;padding:10px;background:var(--card);border-top:1px solid var(--line);box-shadow:0 -8px 18px rgba(0,0,0,.14)}
+.np-act .btn{flex:1;min-width:150px;padding:10px 12px}
+.np>.hint{padding:8px 12px;margin:0;background:var(--card);border-top:1px solid var(--line)}
 .badge.pend{background:#fff4d6;color:#8a5a00}
 @media (prefers-color-scheme:dark){.badge.pend{background:#3d3210;color:#f5c451}}
+.np-act.hide{display:none}
 </style>
 </head>
 <body>
@@ -233,7 +252,7 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 <script>
 (function(){
   var $ = function(id){return document.getElementById(id)};
-  var KEY = '', data = [], imports = [], isel = {}, editId = null, delId = null, sel = {}, shown = [], impName = '', confirmCb = null;
+  var KEY = '', data = [], imports = [], isel = {}, openImp = {}, nsel = {}, nq = {}, editId = null, delId = null, sel = {}, shown = [], impName = '', confirmCb = null;
 
   function norm(s){
     return String(s||'').toLowerCase()
@@ -408,6 +427,86 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
     return api('POST', path).then(function(r){ toast(typeof msg==='function'?msg(r):msg); return loadAll(); });
   }
 
+  /* قائمة أسماء عملية الاستيراد: بحث، تحديد الكل/الجزء، حذف المحدد، وموافقة على المحدد فقط */
+  function namesPanel(i, list){
+    var sel = nsel[i.id] = nsel[i.id] || {};
+    var ids = {}; list.forEach(function(c){ ids[c.id]=1; });
+    Object.keys(sel).forEach(function(k){ if(!ids[k]) delete sel[k]; });   // أسماء حُذفت سابقًا
+    var shownList = list;
+    var np=el('div','np');
+
+    var bar=el('div','np-bar');
+    var q=el('input','np-q'); q.type='search'; q.placeholder='🔍 بحث داخل أسماء هذا الاستيراد…'; q.value=nq[i.id]||''; q.autocomplete='off';
+    var row=el('div','np-row');
+    var lab=el('label'); var all=el('input','chk'); all.type='checkbox'; lab.appendChild(all); lab.appendChild(document.createTextNode('تحديد الكل'));
+    var cnt=el('span',null,''); cnt.style.marginInlineStart='auto';
+    row.appendChild(lab); row.appendChild(cnt);
+    bar.appendChild(q); bar.appendChild(row);
+
+    var box=el('div','np-list');
+    var act=el('div','np-act hide');
+    var bOk=null, bDel=el('button','btn danger sm');
+    if(i.status==='pending'){ bOk=el('button','btn sm'); act.appendChild(bOk); }
+    act.appendChild(bDel);
+    np.appendChild(bar); np.appendChild(box); np.appendChild(act);
+
+    function n(){ return Object.keys(sel).length; }
+    function sync(){
+      var k=n();
+      cnt.textContent = k ? 'المحدد: '+k+' من '+list.length : 'الإجمالي: '+list.length+(shownList.length!==list.length?' • المعروض: '+shownList.length:'');
+      all.checked = shownList.length>0 && shownList.every(function(c){ return sel[c.id]; });
+      act.classList.toggle('hide', !k);
+      bDel.textContent='🗑 حذف المحدد ('+k+')';
+      if(bOk) bOk.textContent='✅ موافقة على المحدد فقط ('+k+')';
+    }
+    function draw(){
+      var t=norm(q.value.trim());
+      shownList = list.filter(function(c){ return !t || norm(c.name).indexOf(t)>-1 || norm(c.role).indexOf(t)>-1 || norm(c.phone).indexOf(t)>-1; });
+      box.textContent='';
+      if(!shownList.length) box.appendChild(el('div','empty','لا توجد أسماء مطابقة'));
+      shownList.forEach(function(c){
+        var r=el('div','nr'+(sel[c.id]?' on':''));
+        var cb=el('input','chk'); cb.type='checkbox'; cb.checked=!!sel[c.id];
+        var av=el('div','av',(c.name||'?').trim().charAt(0));
+        var info=el('div','nr-i');
+        info.appendChild(el('div','nr-n',c.name));
+        if(c.role) info.appendChild(el('div','nr-r',c.role));
+        info.appendChild(el('span','nr-p',c.phone));
+        var flip=function(){ if(sel[c.id]) delete sel[c.id]; else sel[c.id]=1; r.classList.toggle('on', !!sel[c.id]); cb.checked=!!sel[c.id]; sync(); };
+        cb.onclick=function(e){ e.stopPropagation(); };
+        cb.onchange=flip;
+        r.onclick=flip;
+        r.appendChild(cb); r.appendChild(av); r.appendChild(info);
+        box.appendChild(r);
+      });
+      sync();
+    }
+    q.oninput=function(){ nq[i.id]=q.value; draw(); };
+    all.onchange=function(){
+      var on=all.checked; shownList.forEach(function(c){ if(on) sel[c.id]=1; else delete sel[c.id]; }); draw();
+    };
+    bDel.onclick=function(){
+      var ids=Object.keys(sel).map(Number); if(!ids.length) return;
+      confirmBox('حذف الأسماء المحددة','سيتم حذف '+ids.length+' اسم من الاستيراد #'+i.id+' نهائيًا. بقية أسماء هذا الاستيراد لا تتأثر.','حذف المحدد',function(){
+        return api('POST','/api/admin/imports/'+i.id+'/contacts/delete',{ids:ids}).then(function(r){
+          delete nsel[i.id]; toast('تم حذف '+r.removed+' اسم ✓'); return loadAll();
+        });
+      });
+    };
+    if(bOk) bOk.onclick=function(){
+      var ids=Object.keys(sel).map(Number); if(!ids.length) return;
+      var rest=list.length-ids.length;
+      confirmBox('موافقة على المحدد فقط', 'ستظهر '+ids.length+' اسم للجميع فورًا'+(rest>0?'، وتبقى الأسماء الأخرى ('+rest+') بانتظار الموافقة.':'.'),'موافقة على المحدد',function(){
+        return api('POST','/api/admin/imports/'+i.id+'/contacts/approve',{ids:ids}).then(function(r){
+          delete nsel[i.id]; toast('تمت الموافقة على '+r.moved+' اسم ✓'); return loadAll();
+        });
+      });
+    };
+    if(i.remaining>list.length) np.appendChild(el('div','hint','يُعرض أول '+list.length+' اسم فقط من '+i.remaining+'.'));
+    draw();
+    return np;
+  }
+
   function impCard(i){
     var card=el('div','imp');
     var h=el('div','imp-h'), left=el('div');
@@ -428,25 +527,23 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
     if(i.status==='approved' && i.remaining!==i.added) txt+=' • المتبقي منها الآن '+i.remaining;
     card.appendChild(el('div','imp-c',txt));
 
-    var acts=el('div','imp-a'), box=null;
+    var acts=el('div','imp-a'), panel=null;
     if(i.remaining>0){
-      var bn=el('button','btn ghost sm','👁 عرض الأسماء');
-      bn.onclick=function(){
-        if(box){ box.remove(); box=null; bn.textContent='👁 عرض الأسماء'; return; }
+      var bn=el('button','btn ghost sm');
+      var label=function(){ bn.textContent = openImp[i.id] ? '▲ إخفاء الأسماء' : '👁 عرض الأسماء ('+i.remaining+')'; };
+      var show=function(){
         bn.disabled=true;
-        api('GET','/api/admin/imports/'+i.id+'/contacts').then(function(list){
-          box=el('ul','imp-names');
-          list.forEach(function(c){
-            var li=el('li'); li.appendChild(el('b',null,c.name));
-            if(c.role) li.appendChild(el('span',null,' — '+c.role));
-            li.appendChild(document.createTextNode(' ')); li.appendChild(el('span','p',c.phone));
-            box.appendChild(li);
-          });
-          if(i.remaining>list.length) box.appendChild(el('li',null,'… ويوجد '+(i.remaining-list.length)+' اسم آخر'));
-          card.appendChild(box); bn.textContent='إخفاء الأسماء';
-        }).catch(function(e){ toast(e.message); }).then(function(){ bn.disabled=false; });
+        return api('GET','/api/admin/imports/'+i.id+'/contacts').then(function(list){
+          if(panel) panel.remove();
+          panel=namesPanel(i, list); card.appendChild(panel);
+        }).catch(function(e){ openImp[i.id]=false; toast(e.message); }).then(function(){ bn.disabled=false; label(); });
       };
-      acts.appendChild(bn);
+      bn.onclick=function(){
+        if(openImp[i.id]){ openImp[i.id]=false; if(panel){ panel.remove(); panel=null; } label(); return; }
+        openImp[i.id]=true; show();
+      };
+      label(); acts.appendChild(bn);
+      if(openImp[i.id]) setTimeout(show, 0);   // إبقاء القائمة مفتوحة بعد التحديث
     }
     if(i.status==='pending'){
       var ok=el('button','btn sm','✅ موافقة وإظهار للجميع');

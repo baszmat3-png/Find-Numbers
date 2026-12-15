@@ -86,12 +86,56 @@ if (DATABASE_URL) {
       return r.rows;
     },
     async importContacts(id) {
-      const r = await pool.query('SELECT id, name, role, phone FROM contacts WHERE import_id = $1 ORDER BY id LIMIT 300', [id]);
+      const r = await pool.query('SELECT id, name, role, phone FROM contacts WHERE import_id = $1 ORDER BY id LIMIT 2000', [id]);
       return r.rows;
     },
     async getImport(id) {
       const r = await pool.query('SELECT id, status FROM imports WHERE id = $1', [id]);
       return r.rows[0] || null;
+    },
+    // حذف أسماء محددة من دفعة (معلّقة أو معتمدة). إذا فرغت الدفعة تُغلق (rejected / reverted)
+    async deleteImportContacts(id, ids) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const s = await client.query('SELECT status FROM imports WHERE id = $1 FOR UPDATE', [id]);
+        if (!s.rowCount || !['pending', 'approved'].includes(s.rows[0].status)) { await client.query('ROLLBACK'); return null; }
+        const d = await client.query('DELETE FROM contacts WHERE import_id = $1 AND id = ANY($2::int[])', [id, ids]);
+        const left = (await client.query('SELECT COUNT(*)::int AS n FROM contacts WHERE import_id = $1', [id])).rows[0].n;
+        if (left === 0) {
+          await client.query("UPDATE imports SET status = CASE status WHEN 'pending' THEN 'rejected' ELSE 'reverted' END, decided_at = NOW() WHERE id = $1", [id]);
+        }
+        await client.query('COMMIT');
+        return { removed: d.rowCount, remaining: left };
+      } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
+      finally { client.release(); }
+    },
+    // موافقة على جزء من دفعة معلّقة: تنتقل الأسماء المحددة إلى دفعة جديدة معتمدة وتبقى البقية معلّقة
+    async approvePart(id, ids) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const s = await client.query('SELECT * FROM imports WHERE id = $1 FOR UPDATE', [id]);
+        if (!s.rowCount || s.rows[0].status !== 'pending') { await client.query('ROLLBACK'); return null; }
+        const pick = (await client.query('SELECT id FROM contacts WHERE import_id = $1 AND id = ANY($2::int[])', [id, ids])).rows.map((x) => x.id);
+        if (!pick.length) { await client.query('ROLLBACK'); return { moved: 0, remaining: 0 }; }
+        const total = (await client.query('SELECT COUNT(*)::int AS n FROM contacts WHERE import_id = $1', [id])).rows[0].n;
+        if (pick.length === total) {
+          await client.query("UPDATE imports SET status='approved', decided_at=NOW() WHERE id=$1", [id]);
+          await client.query('COMMIT');
+          return { moved: pick.length, remaining: 0, whole: true };
+        }
+        const o = s.rows[0];
+        const ni = await client.query(
+          "INSERT INTO imports (source, file_name, status, added, decided_at) VALUES ($1,$2,'approved',$3,NOW()) RETURNING id",
+          [o.source, (o.file_name ? o.file_name + ' ' : '') + '(جزء معتمد)', pick.length]
+        );
+        await client.query('UPDATE contacts SET import_id = $1 WHERE id = ANY($2::int[])', [ni.rows[0].id, pick]);
+        await client.query('UPDATE imports SET added = GREATEST(added - $2, 0) WHERE id = $1', [id, pick.length]);
+        await client.query('COMMIT');
+        return { moved: pick.length, remaining: total - pick.length, newId: ni.rows[0].id };
+      } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
+      finally { client.release(); }
     },
     // انتقال حالة الدفعة؛ يُرجع null إذا لم تكن بالحالة المطلوبة (حماية من النقر المزدوج)
     async approveImport(id) {
@@ -180,9 +224,38 @@ if (DATABASE_URL) {
       return imports.slice().reverse().slice(0, 200).map((i) => ({ ...i, remaining: rows.filter((r) => r.import_id === i.id).length }));
     },
     async importContacts(id) {
-      return rows.filter((r) => r.import_id === id).slice(0, 300).map(({ id, name, role, phone }) => ({ id, name, role, phone }));
+      return rows.filter((r) => r.import_id === id).slice(0, 2000).map(({ id, name, role, phone }) => ({ id, name, role, phone }));
     },
     async getImport(id) { const i = imports.find((x) => x.id === id); return i ? { id: i.id, status: i.status } : null; },
+    async deleteImportContacts(id, ids) {
+      const i = imports.find((x) => x.id === id);
+      if (!i || !['pending', 'approved'].includes(i.status)) return null;
+      const set = new Set(ids);
+      const before = rows.length;
+      rows = rows.filter((r) => !(r.import_id === id && set.has(r.id)));
+      const left = rows.filter((r) => r.import_id === id).length;
+      if (left === 0) { i.status = i.status === 'pending' ? 'rejected' : 'reverted'; i.decided_at = new Date().toISOString(); }
+      save(); saveImports();
+      return { removed: before - rows.length, remaining: left };
+    },
+    async approvePart(id, ids) {
+      const i = imports.find((x) => x.id === id);
+      if (!i || i.status !== 'pending') return null;
+      const set = new Set(ids);
+      const pick = rows.filter((r) => r.import_id === id && set.has(r.id));
+      if (!pick.length) return { moved: 0, remaining: 0 };
+      const total = rows.filter((r) => r.import_id === id).length;
+      if (pick.length === total) { i.status = 'approved'; i.decided_at = new Date().toISOString(); saveImports(); return { moved: pick.length, remaining: 0, whole: true }; }
+      const ni = {
+        id: nextImportId++, source: i.source, file_name: (i.file_name ? i.file_name + ' ' : '') + '(جزء معتمد)', status: 'approved',
+        added: pick.length, duplicates: 0, invalid: 0, created_at: new Date().toISOString(), decided_at: new Date().toISOString(),
+      };
+      imports.push(ni);
+      pick.forEach((r) => { r.import_id = ni.id; });
+      i.added = Math.max(i.added - pick.length, 0);
+      save(); saveImports();
+      return { moved: pick.length, remaining: total - pick.length, newId: ni.id };
+    },
     async approveImport(id) {
       const i = imports.find((x) => x.id === id);
       if (!i || i.status !== 'pending') return false;
@@ -264,7 +337,9 @@ app.set('trust proxy', 1);
 app.disable('x-powered-by');
 const smallJson = express.json({ limit: '10kb' });
 const bigJson = express.json({ limit: '2mb' });
-app.use((req, res, next) => (req.path.endsWith('/import') ? next() : smallJson(req, res, next)));
+// مسارات الاستيراد وحذف/اعتماد أسماء محددة تستقبل قوائم كبيرة فتستخدم المحلّل الكبير
+const BIG_BODY = /\/import$|\/contacts\/(delete|approve)$/;
+app.use((req, res, next) => (BIG_BODY.test(req.path) ? next() : smallJson(req, res, next)));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('X-Frame-Options', 'SAMEORIGIN');
@@ -459,6 +534,34 @@ app.get('/api/admin/imports/:id/contacts', adminAuth, async (req, res) => {
   if (id === null) return res.status(400).json({ error: 'معرّف غير صالح' });
   try { res.json(await store.importContacts(id)); }
   catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
+});
+
+const idList = (v) => (Array.isArray(v) ? [...new Set(v.map((x) => parseInt(x, 10)).filter(Number.isInteger))] : []);
+
+// حذف أسماء محددة من داخل عملية استيراد
+app.post('/api/admin/imports/:id/contacts/delete', adminAuth, bigJson, async (req, res) => {
+  const id = idOf(req), ids = idList(req.body && req.body.ids);
+  if (id === null) return res.status(400).json({ error: 'معرّف غير صالح' });
+  if (!ids.length) return res.status(400).json({ error: 'لم يتم تحديد أي اسم' });
+  try {
+    const r = await store.deleteImportContacts(id, ids);
+    if (r === null) return res.status(409).json({ error: 'لا يمكن تعديل هذه العملية' });
+    if (r.removed) broadcast();
+    res.json(r);
+  } catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
+});
+
+// موافقة على أسماء محددة فقط (تبقى بقية الأسماء بانتظار الموافقة)
+app.post('/api/admin/imports/:id/contacts/approve', adminAuth, bigJson, async (req, res) => {
+  const id = idOf(req), ids = idList(req.body && req.body.ids);
+  if (id === null) return res.status(400).json({ error: 'معرّف غير صالح' });
+  if (!ids.length) return res.status(400).json({ error: 'لم يتم تحديد أي اسم' });
+  try {
+    const r = await store.approvePart(id, ids);
+    if (r === null) return res.status(409).json({ error: 'هذه العملية ليست بانتظار الموافقة' });
+    if (r.moved) broadcast();
+    res.json(r);
+  } catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
 });
 
 // الموافقة على الكل (يجب تعريفه قبل مسار :id)
