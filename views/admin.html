@@ -7,6 +7,7 @@
 <meta name="robots" content="noindex,nofollow">
 <script src="https://cdnjs.cloudflare.com/ajax/libs/xlsx/0.18.5/xlsx.full.min.js"></script>
 <script src="/import.js"></script>
+<script src="/classify.js"></script>
 <link href="https://fonts.googleapis.com/css2?family=Tajawal:wght@400;500;700&display=swap" rel="stylesheet">
 <style>
 :root{--bg:#f4f6fb;--card:#fff;--text:#14213d;--muted:#6b7280;--primary:#1e4fd8;--primary-t:#fff;--line:#e3e7f0;--soft:#eaf0ff;--ok:#0f9d58;--err:#d93025;--errbg:#fdecea}
@@ -116,6 +117,21 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 .badge.pend{background:#fff4d6;color:#8a5a00}
 @media (prefers-color-scheme:dark){.badge.pend{background:#3d3210;color:#f5c451}}
 .np-act.hide{display:none}
+/* فلاتر المحافظة والقطاع */
+.filters{display:flex;gap:8px;margin:0 0 10px;flex-wrap:wrap}
+.filters select{flex:1;min-width:150px;margin:0;padding:10px 12px;font-size:14px}
+.filters .btn{margin:0;width:auto}
+.chkline{display:flex;align-items:center;gap:10px;margin-top:14px;font-size:14px;font-weight:500;cursor:pointer}
+.chkline .chk{width:20px;height:20px;flex:none}
+/* مراجعة الأرقام المكررة */
+.dr{align-items:flex-start}
+.dr .nr-p{margin:0 0 6px}
+.dr-l{font-size:13px;line-height:1.55;color:var(--muted)}
+.dr-l em{font-style:normal;font-weight:700}
+.dr-l.new{color:var(--text);font-weight:700}
+.nr.done{opacity:.62;cursor:default}
+.dr-st{width:20px;flex:none;text-align:center;font-size:16px}
+.bk-note{color:var(--muted);font-size:13px;margin:0 0 12px}
 </style>
 </head>
 <body>
@@ -141,6 +157,7 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
       <button class="nav on" data-view="contacts"><span>👥 جهات الاتصال</span></button>
       <button class="nav" data-view="pending"><span>⏳ بانتظار الموافقة</span><b class="nb hide" id="nb-pending">0</b></button>
       <button class="nav" data-view="history"><span>🕘 سجل الاستيرادات</span></button>
+      <button class="nav" data-view="backups"><span>💾 النسخ الاحتياطي</span></button>
     </nav>
     <div class="side-foot">
       <a class="btn ghost sm" href="/" style="text-decoration:none;text-align:center">الصفحة العامة</a>
@@ -170,6 +187,11 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
     <button class="btn ghost" id="imp">📥 استيراد</button>
     <button class="btn" id="xl" style="background:var(--ok);color:#fff">📊 تصدير Excel</button>
   </div>
+  <div class="filters">
+    <select id="fg" aria-label="المحافظة"><option value="">كل المحافظات</option></select>
+    <select id="fs" aria-label="القطاع"><option value="">كل القطاعات</option></select>
+    <button class="btn ghost sm hide" id="fclear">✕ مسح الفلاتر</button>
+  </div>
   <div class="selbar"><label><input type="checkbox" class="chk" id="selall"> تحديد الكل</label><span id="count" style="margin-inline-start:auto"></span><button class="btn ghost sm hide" id="bulkhide">🙈 إخفاء المحدد</button><button class="btn ghost sm hide" id="bulkshow">👁 إظهار المحدد</button><button class="btn danger sm hide" id="bulk">🗑 حذف المحدد</button></div>
   <div id="list"></div>
   </div>
@@ -197,6 +219,13 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
     </div>
     <div id="hist-list"></div>
   </div>
+
+  <!-- القسم: النسخ الاحتياطي -->
+  <div id="view-backups" class="hide">
+    <p class="bk-note">تؤخذ نسخة تلقائية كل 24 ساعة ويُحتفظ بآخر 20 نسخة. النسخة تضم الأسماء المعتمدة (الظاهرة والمخفية). «استعادة المفقود» تضيف الأرقام غير الموجودة حاليًا كعملية استيراد يمكن التراجع عنها، ولا تعدّل ولا تحذف أي اسم موجود.</p>
+    <div style="margin-bottom:12px"><button class="btn" id="bk-new">💾 إنشاء نسخة الآن</button></div>
+    <div id="bk-list"></div>
+  </div>
   </main>
 </div>
 </section>
@@ -219,6 +248,7 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   <p class="hint">Excel ‏(xlsx / xls) أو CSV أو VCF — يتم التعرف على الاسم والرقم والمنصب تلقائيًا. استيراد المسؤول يُعتمد ويظهر للجميع فورًا، ويمكن التراجع عنه من «سجل الاستيرادات».</p>
   <label for="icc">رمز البلد للأرقام التي بلا رمز دولي</label>
   <select id="icc" dir="ltr"></select>
+  <label class="chkline" for="iupd"><input type="checkbox" class="chk" id="iupd"> تحديث الاسم والمنصب للأرقام الموجودة باسم مختلف</label>
   <label class="drop" for="ifile">📂 اضغط لاختيار ملف</label>
   <input id="ifile" type="file" accept=".vcf,.vcs,.xlsx,.xls,.xlsm,.ods,.csv" hidden>
   <div id="ipreview"></div>
@@ -252,7 +282,7 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 <script>
 (function(){
   var $ = function(id){return document.getElementById(id)};
-  var KEY = '', data = [], imports = [], isel = {}, openImp = {}, nsel = {}, nq = {}, editId = null, delId = null, sel = {}, shown = [], impName = '', confirmCb = null;
+  var KEY = '', data = [], imports = [], isel = {}, openImp = {}, openDup = {}, dsel = {}, backups = [], nsel = {}, nq = {}, editId = null, delId = null, sel = {}, shown = [], impName = '', confirmCb = null;
 
   function norm(s){
     return String(s||'').toLowerCase()
@@ -275,7 +305,7 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
 
   function loadAll(){
     return Promise.all([api('GET','/api/admin/contacts'), api('GET','/api/admin/imports')]).then(function(r){
-      data=r[0]; imports=r[1]; render(); renderImports();
+      data=r[0]; imports=r[1]; fillFilters(); render(); renderImports();
     });
   }
 
@@ -288,9 +318,14 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   function render(){
     stats();
     var q = norm($('q').value.trim()), list = $('list');
-    var res = data.filter(function(c){ return !q || norm(c.name).indexOf(q)>-1 || norm(c.role).indexOf(q)>-1 || norm(c.phone).indexOf(q)>-1; });
+    var fg=$('fg').value, fs=$('fs').value, filtered=!!(fg||fs);
+    $('fclear').classList.toggle('hide', !filtered);
+    var res = data.filter(function(c){
+      if(filtered){ var k=Classify.classify(c.role); if((fg && k.gov!==fg) || (fs && k.sector!==fs)) return false; }
+      return !q || norm(c.name).indexOf(q)>-1 || norm(c.role).indexOf(q)>-1 || norm(c.phone).indexOf(q)>-1;
+    });
     shown = res;
-    $('count').textContent = (q?'نتائج البحث: ':'الكل: ') + res.length;
+    $('count').textContent = ((q||filtered)?'النتائج: ':'الكل: ') + res.length;
     list.textContent = '';
     syncSel();
     if(!res.length){ var e=document.createElement('div'); e.className='empty'; e.textContent='لا توجد جهات اتصال'; list.appendChild(e); return; }
@@ -348,6 +383,13 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   };
 
   $('q').addEventListener('input', render);
+  function fillFilters(){
+    var f=Classify.facets(data);
+    Classify.fillSelect($('fg'), f.gov, 'كل المحافظات', Classify.NO_GOV);
+    Classify.fillSelect($('fs'), f.sector, 'كل القطاعات', Classify.OTHER);
+  }
+  $('fg').onchange=render; $('fs').onchange=render;
+  $('fclear').onclick=function(){ $('fg').value=''; $('fs').value=''; render(); };
 
   function syncSel(){
     var n = Object.keys(sel).length;
@@ -396,9 +438,10 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   };
 
   /* ---------- الأقسام (القائمة الجانبية) ---------- */
-  var TITLES={contacts:'👥 جهات الاتصال',pending:'⏳ بانتظار الموافقة',history:'🕘 سجل الاستيرادات'};
+  var TITLES={contacts:'👥 جهات الاتصال',pending:'⏳ بانتظار الموافقة',history:'🕘 سجل الاستيرادات',backups:'💾 النسخ الاحتياطي'};
   function setView(v){
-    ['contacts','pending','history'].forEach(function(k){ $('view-'+k).classList.toggle('hide', k!==v); });
+    ['contacts','pending','history','backups'].forEach(function(k){ $('view-'+k).classList.toggle('hide', k!==v); });
+    if(v==='backups') loadBackups();
     Array.prototype.forEach.call(document.querySelectorAll('.nav'), function(b){ b.classList.toggle('on', b.getAttribute('data-view')===v); });
     $('vtitle').textContent=TITLES[v];
     closeSide();
@@ -426,6 +469,112 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   function act(path, msg){
     return api('POST', path).then(function(r){ toast(typeof msg==='function'?msg(r):msg); return loadAll(); });
   }
+
+  /* الأرقام المكررة: الرقم موجود باسم مختلف، والقرار للمسؤول (تحديث بالجديد أو تجاهل) */
+  function dupsPanel(i, list){
+    var ds = dsel[i.id] = dsel[i.id] || {};
+    var pend = list.filter(function(d){ return d.action==='pending'; });
+    var live = {}; pend.forEach(function(d){ live[d.id]=1; });
+    Object.keys(ds).forEach(function(k){ if(!live[k]) delete ds[k]; });
+    var np=el('div','np');
+    var bar=el('div','np-bar'), row=el('div','np-row');
+    var lab=el('label'), all=el('input','chk'); all.type='checkbox';
+    lab.appendChild(all); lab.appendChild(document.createTextNode('تحديد الكل'));
+    var cnt=el('span'); cnt.style.marginInlineStart='auto';
+    row.appendChild(lab); row.appendChild(cnt); bar.appendChild(row);
+    var box=el('div','np-list');
+    var act=el('div','np-act');
+    var bUp=el('button','btn sm'), bIg=el('button','btn ghost sm'), bUpAll=el('button','btn ghost sm'), bIgAll=el('button','btn ghost sm');
+    [bUp,bIg,bUpAll,bIgAll].forEach(function(b){ act.appendChild(b); });
+    np.appendChild(bar); np.appendChild(box); np.appendChild(act);
+    var txt=function(n,r){ return n+(r?' — '+r:''); };
+    function sync(){
+      var k=Object.keys(ds).length;
+      cnt.textContent = k ? 'المحدد: '+k+' من '+pend.length : 'بانتظار القرار: '+pend.length+' من '+list.length;
+      all.checked = pend.length>0 && k===pend.length; all.disabled = !pend.length;
+      bUp.classList.toggle('hide', !k); bIg.classList.toggle('hide', !k);
+      bUp.textContent='🔄 تحديث المحدد ('+k+')'; bIg.textContent='⏭ تجاهل المحدد ('+k+')';
+      bUpAll.textContent='🔄 تحديث الكل ('+pend.length+')'; bIgAll.textContent='⏭ تجاهل الكل ('+pend.length+')';
+      act.classList.toggle('hide', !pend.length);
+    }
+    function draw(){
+      box.textContent='';
+      list.forEach(function(d){
+        var done = d.action!=='pending';
+        var r=el('div','nr dr'+(ds[d.id]?' on':'')+(done?' done':''));
+        if(!done){
+          var cb=el('input','chk'); cb.type='checkbox'; cb.checked=!!ds[d.id];
+          var flip=function(){ if(ds[d.id]) delete ds[d.id]; else ds[d.id]=1; r.classList.toggle('on',!!ds[d.id]); cb.checked=!!ds[d.id]; sync(); };
+          cb.onclick=function(e){ e.stopPropagation(); }; cb.onchange=flip; r.onclick=flip; r.appendChild(cb);
+        } else r.appendChild(el('span','dr-st', d.action==='updated'?'🔄':'⏭'));
+        var info=el('div','nr-i');
+        info.appendChild(el('span','nr-p',d.phone));
+        var oldN = d.action==='pending' ? (d.cur_name||d.old_name) : d.old_name, oldR = d.action==='pending' ? (d.cur_role||d.old_role) : d.old_role;
+        var l1=el('div','dr-l'); l1.appendChild(el('em',null, d.action==='updated'?'قبل: ':'الحالي: ')); l1.appendChild(document.createTextNode(txt(oldN,oldR)));
+        var l2=el('div','dr-l new'); l2.appendChild(el('em',null, d.action==='ignored'?'الجديد (تم تجاهله): ':d.action==='updated'?'بعد: ':'الجديد: ')); l2.appendChild(document.createTextNode(txt(d.new_name,d.new_role)));
+        info.appendChild(l1); info.appendChild(l2);
+        r.appendChild(info); box.appendChild(r);
+      });
+      sync();
+    }
+    function resolve(action, all, n){
+      var body = all ? {action:action, all:true} : {action:action, ids:Object.keys(ds).map(Number)};
+      var go=function(){
+        return api('POST','/api/admin/imports/'+i.id+'/dups/resolve', body).then(function(r){
+          delete dsel[i.id];
+          toast(action==='update' ? 'تم تحديث '+r.updated+' اسم ✓' : 'تم تجاهل '+r.ignored+' رقم');
+          return loadAll();
+        });
+      };
+      if(action==='update') confirmBox('تحديث الأسماء', 'سيتم استبدال الاسم والمنصب الحاليين لـ '+n+' رقم بالقيم الجديدة من الملف. يمكن إعادتها بالتراجع عن عملية الاستيراد هذه.', 'تحديث', go);
+      else go().catch(function(e){ toast(e.message); });
+    }
+    all.onchange=function(){ if(all.checked) pend.forEach(function(d){ ds[d.id]=1; }); else ds={}, dsel[i.id]=ds; draw(); };
+    bUp.onclick=function(){ resolve('update', false, Object.keys(ds).length); };
+    bIg.onclick=function(){ resolve('ignore', false, Object.keys(ds).length); };
+    bUpAll.onclick=function(){ resolve('update', true, pend.length); };
+    bIgAll.onclick=function(){ resolve('ignore', true, pend.length); };
+    draw();
+    return np;
+  }
+
+  /* ---------- النسخ الاحتياطي ---------- */
+  function loadBackups(){
+    return api('GET','/api/admin/backups').then(function(b){ backups=b; renderBackups(); }).catch(function(e){ toast(e.message); });
+  }
+  function downloadBackup(b){
+    fetch('/api/admin/backups/'+b.id+'/download',{headers:{'x-admin-key':KEY}})
+      .then(function(r){ if(!r.ok) throw new Error('تعذّر التنزيل'); return r.blob(); })
+      .then(function(blob){ saveBlob(blob,'backup-'+b.id+'-'+stamp()+'.csv'); })
+      .catch(function(e){ toast(e.message); });
+  }
+  function renderBackups(){
+    var l=$('bk-list'); l.textContent='';
+    if(!backups.length){ l.appendChild(el('div','empty','لا توجد نسخ بعد. تُؤخذ أول نسخة تلقائيًا بعد دقائق، أو أنشئ واحدة الآن.')); return; }
+    backups.forEach(function(b){
+      var card=el('div','imp'), h=el('div','imp-h'), left=el('div');
+      left.appendChild(el('div','imp-t','نسخة #'+b.id));
+      left.appendChild(el('div','imp-m',fmt(b.created_at)));
+      h.appendChild(left); h.appendChild(el('span','st'+(b.kind==='auto'?' approved':''), b.kind==='auto'?'🕒 تلقائية':'✋ يدوية'));
+      card.appendChild(h); card.appendChild(el('div','imp-c', b.count+' جهة اتصال'));
+      var a=el('div','imp-a');
+      var dl=el('button','btn ghost sm','⬇️ تنزيل CSV'); dl.onclick=function(){ downloadBackup(b); };
+      var rs=el('button','btn sm','♻️ استعادة المفقود');
+      rs.onclick=function(){
+        confirmBox('استعادة من النسخة #'+b.id,'ستُضاف الأرقام الموجودة في هذه النسخة وغير الموجودة حاليًا، كعملية استيراد يمكن التراجع عنها. لن يتغير أو يُحذف أي اسم موجود.','استعادة',function(){
+          return api('POST','/api/admin/backups/'+b.id+'/restore').then(function(r){
+            toast(r.restored ? 'تمت استعادة '+r.restored+' اسم ✓' : 'لا يوجد مفقود: كل الأرقام موجودة'); return loadAll();
+          });
+        });
+      };
+      a.appendChild(dl); a.appendChild(rs); card.appendChild(a); l.appendChild(card);
+    });
+  }
+  $('bk-new').onclick=function(){
+    var b=$('bk-new'); b.disabled=true;
+    api('POST','/api/admin/backups').then(function(r){ toast('تم إنشاء نسخة بـ '+r.count+' جهة ✓'); return loadBackups(); })
+      .catch(function(e){ toast(e.message); }).then(function(){ b.disabled=false; });
+  };
 
   /* قائمة أسماء عملية الاستيراد: بحث، تحديد الكل/الجزء، حذف المحدد، وموافقة على المحدد فقط */
   function namesPanel(i, list){
@@ -518,12 +667,12 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
     left.style.cssText='display:flex;gap:10px;align-items:flex-start;min-width:0';
     var info=el('div');
     info.appendChild(el('div','imp-t','استيراد #'+i.id+(i.fileName?' — '+i.fileName:'')));
-    info.appendChild(el('div','imp-m',(i.source==='admin'?'🛡 المسؤول':'👤 زائر')+' • '+fmt(i.createdAt)));
+    info.appendChild(el('div','imp-m',(i.source==='admin'?'🛡 المسؤول':i.source==='restore'?'💾 استعادة':'👤 زائر')+' • '+fmt(i.createdAt)));
     left.appendChild(info);
     h.appendChild(left); h.appendChild(el('span','st '+i.status, ST[i.status]||i.status));
     card.appendChild(h);
 
-    var txt=i.added+' جهة اتصال'+(i.duplicates?' • '+i.duplicates+' مكررة تم تجاهلها':'')+(i.invalid?' • '+i.invalid+' غير صالحة':'');
+    var txt=i.added+' جهة اتصال'+(i.duplicates?' • '+i.duplicates+' موجودة مسبقًا':'')+(i.invalid?' • '+i.invalid+' غير صالحة':'')+(i.conflicts?' • ⚠️ '+i.conflicts+' باسم مختلف بانتظار قرارك':'')+(i.updated?' • 🔄 تم تحديث '+i.updated+' اسم':'');
     if(i.status==='approved' && i.remaining!==i.added) txt+=' • المتبقي منها الآن '+i.remaining;
     card.appendChild(el('div','imp-c',txt));
 
@@ -544,6 +693,23 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
       };
       label(); acts.appendChild(bn);
       if(openImp[i.id]) setTimeout(show, 0);   // إبقاء القائمة مفتوحة بعد التحديث
+    }
+    if((i.conflicts>0 || i.updated>0) && (i.status==='pending' || i.status==='approved')){
+      var bdp=el('button','btn ghost sm'), dpanel=null;
+      var dlabel=function(){ bdp.textContent = openDup[i.id] ? '▲ إخفاء المكررات' : '🔍 مراجعة المكررات'+(i.conflicts?' ('+i.conflicts+')':''); };
+      var dshow=function(){
+        bdp.disabled=true;
+        return api('GET','/api/admin/imports/'+i.id+'/dups').then(function(list){
+          if(dpanel) dpanel.remove();
+          dpanel=dupsPanel(i, list); card.appendChild(dpanel);
+        }).catch(function(e){ openDup[i.id]=false; toast(e.message); }).then(function(){ bdp.disabled=false; dlabel(); });
+      };
+      bdp.onclick=function(){
+        if(openDup[i.id]){ openDup[i.id]=false; if(dpanel){ dpanel.remove(); dpanel=null; } dlabel(); return; }
+        openDup[i.id]=true; dshow();
+      };
+      dlabel(); acts.appendChild(bdp);
+      if(openDup[i.id]) setTimeout(dshow,0);
     }
     if(i.status==='pending'){
       var ok=el('button','btn sm','✅ موافقة وإظهار للجميع');
@@ -641,9 +807,9 @@ dialog::backdrop{background:rgba(0,0,0,.5)}
   $('iok').onclick=function(){
     if(!impList) return;
     var b=$('iok'); b.disabled=true; imsg('جارٍ الإضافة…');
-    ContactImport.upload('/api/admin/contacts/import', impList, {'x-admin-key':KEY}, impName).then(function(r){
+    ContactImport.upload('/api/admin/contacts/import', impList, {'x-admin-key':KEY}, impName, {updateExisting: $('iupd').checked}).then(function(r){
       resetImp(); b.disabled=false; loadAll();
-      imsg('تمت إضافة '+r.added+' جهة'+(r.duplicates?' • '+r.duplicates+' موجودة مسبقًا':'')+(r.invalid?' • '+r.invalid+' غير صالحة':'')+' ✓ — يمكنك التراجع عنها من «سجل الاستيرادات»','ok');
+      imsg('تمت إضافة '+r.added+' جهة'+(r.duplicates?' • '+r.duplicates+' موجودة مسبقًا':'')+(r.updated?' • تم تحديث '+r.updated+' اسم':'')+(r.conflicts?' • '+r.conflicts+' باسم مختلف بانتظار قرارك في «سجل الاستيرادات»':'')+(r.invalid?' • '+r.invalid+' غير صالحة':'')+' ✓ — يمكنك التراجع عنها من «سجل الاستيرادات»','ok');
     }).catch(function(e){ b.disabled=false; imsg(e.message,'err'); });
   };
 

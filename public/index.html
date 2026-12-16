@@ -53,6 +53,9 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
 .sum{margin-top:16px;font-weight:700}
 .sample{margin:8px 0 0;padding:0;list-style:none;font-size:13px;color:var(--muted)}
 .sample li{padding:5px 0;border-bottom:1px solid var(--line)}
+.filters{display:flex;gap:8px;margin-top:10px}
+.filters select{margin-top:0;flex:1;min-width:0;padding:10px 12px;font-size:14px;appearance:auto}
+.fclear{flex:none;border:1px solid var(--line);background:var(--card);color:var(--err);font:inherit;font-weight:700;font-size:13px;border-radius:12px;padding:0 12px;cursor:pointer}
 .live{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--ok);margin-inline-end:6px}
 </style>
 </head>
@@ -73,6 +76,11 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
 
 <section id="v-search">
   <input id="q" type="search" placeholder="اكتب اسمًا أو منصبًا أو رقمًا…" autocomplete="off" style="margin-top:0">
+  <div class="filters">
+    <select id="fg" aria-label="المحافظة"><option value="">كل المحافظات</option></select>
+    <select id="fs" aria-label="القطاع"><option value="">كل القطاعات</option></select>
+    <button class="fclear hide" id="fclear" type="button" aria-label="مسح الفلاتر">✕</button>
+  </div>
   <div class="count" id="count"></div>
   <div id="list"><div class="empty">جارٍ التحميل…</div></div>
 </section>
@@ -108,6 +116,7 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
 </div>
 
 <script src="/import.js"></script>
+<script src="/classify.js"></script>
 <script>
 (function(){
   var contacts = [], ready = false, failed = false;
@@ -138,14 +147,17 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
 
   function render(){
     var q = norm($('q').value.trim()), list = $('list');
+    var fg = $('fg').value, fs = $('fs').value, filtered = !!(fg || fs);
+    $('fclear').classList.toggle('hide', !filtered);
     var res = contacts.filter(function(c){
+      if(filtered){ var k=Classify.classify(c.role); if((fg && k.gov!==fg) || (fs && k.sector!==fs)) return false; }
       var qd=digits(q).replace(/^0+/,'');
       return !q || norm(c.name).indexOf(q)>-1 || norm(c.role).indexOf(q)>-1 || norm(c.phone).indexOf(q)>-1 || (qd.length>=3 && intl(c.phone).indexOf(qd)>-1);
     });
     $('total').textContent = ready && !failed ? contacts.length.toLocaleString('en-US') : '…';
     var MAX = 100, total = res.length, more = total > MAX;
     if(more) res = res.slice(0, MAX);
-    $('count').textContent = !ready ? '' : q ? 'نتائج البحث: ' + total + (more ? ' (يظهر أول ' + MAX + ' — دقّق البحث لتضييق النتائج)' : '')
+    $('count').textContent = !ready ? '' : (q || filtered) ? 'النتائج: ' + total + (more ? ' (يظهر أول ' + MAX + ' — دقّق البحث لتضييق النتائج)' : '')
       : (more ? 'يظهر أول ' + MAX + ' فقط — ابحث بالاسم أو الرقم لإظهار البقية' : '');
     list.textContent = '';
     if(!res.length){
@@ -182,12 +194,20 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
   $('t-add').onclick = function(){show('a')};
   $('t-imp').onclick = function(){show('i')};
   $('q').addEventListener('input', render);
+  // القوائم المنسدلة للمحافظة والقطاع (تُحدَّث مع كل تحميل للبيانات)
+  function fillFilters(){
+    var f=Classify.facets(contacts);
+    Classify.fillSelect($('fg'), f.gov, 'كل المحافظات', Classify.NO_GOV);
+    Classify.fillSelect($('fs'), f.sector, 'كل القطاعات', Classify.OTHER);
+  }
+  $('fg').onchange = render; $('fs').onchange = render;
+  $('fclear').onclick = function(){ $('fg').value=''; $('fs').value=''; render(); };
 
   function msg(t, ok){ var m=$('msg'); m.textContent=t; m.className='msg '+(ok?'ok':'err'); }
 
   function load(){
     fetch('/api/contacts').then(function(r){ if(!r.ok) throw 0; return r.json(); })
-      .then(function(d){ contacts=d; ready=true; failed=false; render(); })
+      .then(function(d){ contacts=d; ready=true; failed=false; fillFilters(); render(); })
       .catch(function(){ ready=true; failed=true; render(); });
   }
 
@@ -200,7 +220,7 @@ select{width:100%;font:inherit;color:var(--text);background:var(--bg);border:1px
     fetch('/api/contacts',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({name:name,role:role,phone:phone})})
       .then(function(r){ return r.json().then(function(j){ if(!r.ok) throw new Error(j.error||''); return j; }); })
       .then(function(c){
-        contacts.unshift(c); render();
+        contacts.unshift(c); fillFilters(); render();
         $('n').value=$('r').value=$('p').value='';
         msg('تمت إضافة جهة الاتصال بنجاح ✓',true);
       })

@@ -20,6 +20,31 @@ if (DATABASE_URL) {
     connectionString: DATABASE_URL,
     ssl: process.env.PGSSL === 'true' ? { rejectUnauthorized: false } : false,
   });
+  // تطبيق قرار المسؤول على أرقام مكررة داخل معاملة قائمة
+  async function pgResolveDups(client, importId, ids, action) {
+    if (!ids.length) return { updated: 0, ignored: 0 };
+    if (action === 'update') {
+      // التقط القيم الحالية قبل الاستبدال ليتمكن التراجع من إعادتها
+      await client.query(
+        `UPDATE import_dups d SET old_name = c.name, old_role = c.role FROM contacts c
+         WHERE d.id = ANY($1::int[]) AND d.import_id = $2 AND d.action = 'pending' AND c.id = d.contact_id`,
+        [ids, importId]
+      );
+      const u = await client.query(
+        `UPDATE contacts c SET name = d.new_name, role = CASE WHEN d.new_role <> '' THEN d.new_role ELSE c.role END
+         FROM import_dups d
+         WHERE d.id = ANY($1::int[]) AND d.import_id = $2 AND d.action = 'pending' AND d.contact_id = c.id
+         RETURNING d.id`,
+        [ids, importId]
+      );
+      const done = u.rows.map((x) => x.id);
+      if (done.length) await client.query("UPDATE import_dups SET action = 'updated' WHERE id = ANY($1::int[])", [done]);
+      const ig = await client.query("UPDATE import_dups SET action = 'ignored' WHERE id = ANY($1::int[]) AND import_id = $2 AND action = 'pending'", [ids, importId]);
+      return { updated: done.length, ignored: ig.rowCount };
+    }
+    const ig = await client.query("UPDATE import_dups SET action = 'ignored' WHERE id = ANY($1::int[]) AND import_id = $2 AND action = 'pending'", [ids, importId]);
+    return { updated: 0, ignored: ig.rowCount };
+  }
   store = {
     async init() {
       await pool.query(`CREATE TABLE IF NOT EXISTS contacts (
@@ -44,6 +69,27 @@ if (DATABASE_URL) {
       )`);
       await pool.query('ALTER TABLE contacts ADD COLUMN IF NOT EXISTS import_id INTEGER');
       await pool.query('CREATE INDEX IF NOT EXISTS contacts_import_id_idx ON contacts (import_id)');
+      // أرقام مكررة صادفها الاستيراد: بانتظار قرار المسؤول (pending) أو updated / ignored
+      await pool.query(`CREATE TABLE IF NOT EXISTS import_dups (
+        id SERIAL PRIMARY KEY,
+        import_id INTEGER NOT NULL,
+        contact_id INTEGER,
+        phone TEXT NOT NULL,
+        new_name TEXT NOT NULL,
+        new_role TEXT NOT NULL DEFAULT '',
+        old_name TEXT NOT NULL DEFAULT '',
+        old_role TEXT NOT NULL DEFAULT '',
+        action TEXT NOT NULL DEFAULT 'pending'
+      )`);
+      await pool.query('CREATE INDEX IF NOT EXISTS import_dups_import_id_idx ON import_dups (import_id)');
+      // نسخ احتياطية لقطات من الأسماء (آخر 20 نسخة)
+      await pool.query(`CREATE TABLE IF NOT EXISTS backups (
+        id SERIAL PRIMARY KEY,
+        kind TEXT NOT NULL DEFAULT 'auto',
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        count INTEGER NOT NULL DEFAULT 0,
+        data JSONB NOT NULL
+      )`);
     },
     // الزوار يرون فقط: غير المخفي، وإما بلا دفعة استيراد (قديم/يدوي) أو من دفعة موافَق عليها
     async list(all = false) {
@@ -59,7 +105,8 @@ if (DATABASE_URL) {
       );
       return all ? r.rows.map((x) => ({ ...x, pending: !!x.pending })) : r.rows;
     },
-    async addImport(meta, list) {
+    // dups: [{ contactId, phone, newName, newRole, oldName, oldRole }]؛ applyUpdates يطبّق التحديث فورًا
+    async addImport(meta, list, dups = [], applyUpdates = false) {
       const client = await pool.connect();
       try {
         await client.query('BEGIN');
@@ -68,10 +115,23 @@ if (DATABASE_URL) {
            VALUES ($1,$2,$3,$4,$5,$6, CASE WHEN $3 = 'pending' THEN NULL ELSE NOW() END) RETURNING *`,
           [meta.source, meta.fileName, meta.status, list.length, meta.duplicates, meta.invalid]
         );
-        await client.query(
-          'INSERT INTO contacts (name, role, phone, import_id) SELECT t.n, t.r, t.p, $4::int FROM unnest($1::text[], $2::text[], $3::text[]) AS t(n, r, p)',
-          [list.map((c) => c.name), list.map((c) => c.role), list.map((c) => c.phone), ir.rows[0].id]
-        );
+        const importId = ir.rows[0].id;
+        if (list.length) {
+          await client.query(
+            'INSERT INTO contacts (name, role, phone, import_id) SELECT t.n, t.r, t.p, $4::int FROM unnest($1::text[], $2::text[], $3::text[]) AS t(n, r, p)',
+            [list.map((c) => c.name), list.map((c) => c.role), list.map((c) => c.phone), importId]
+          );
+        }
+        if (dups.length) {
+          const ins = await client.query(
+            `INSERT INTO import_dups (import_id, contact_id, phone, new_name, new_role, old_name, old_role, action)
+             SELECT $1::int, t.cid, t.ph, t.nn, t.nr, t.onm, t.orl, 'pending'
+             FROM unnest($2::int[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) AS t(cid, ph, nn, nr, onm, orl)
+             RETURNING id`,
+            [importId, dups.map((d) => d.contactId), dups.map((d) => d.phone), dups.map((d) => d.newName), dups.map((d) => d.newRole), dups.map((d) => d.oldName), dups.map((d) => d.oldRole)]
+          );
+          if (applyUpdates) await pgResolveDups(client, importId, ins.rows.map((x) => x.id), 'update');
+        }
         await client.query('COMMIT');
         return ir.rows[0];
       } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
@@ -80,10 +140,66 @@ if (DATABASE_URL) {
     async listImports() {
       const r = await pool.query(
         `SELECT i.id, i.source, i.file_name, i.status, i.added, i.duplicates, i.invalid, i.created_at, i.decided_at,
-                (SELECT COUNT(*)::int FROM contacts c WHERE c.import_id = i.id) AS remaining
+                (SELECT COUNT(*)::int FROM contacts c WHERE c.import_id = i.id) AS remaining,
+                (SELECT COUNT(*)::int FROM import_dups d WHERE d.import_id = i.id AND d.action = 'pending') AS conflicts,
+                (SELECT COUNT(*)::int FROM import_dups d WHERE d.import_id = i.id AND d.action = 'updated') AS updated
          FROM imports i ORDER BY i.id DESC LIMIT 200`
       );
       return r.rows;
+    },
+    async listDups(importId) {
+      const r = await pool.query(
+        `SELECT d.id, d.phone, d.new_name, d.new_role, d.old_name, d.old_role, d.action, c.name AS cur_name, c.role AS cur_role
+         FROM import_dups d LEFT JOIN contacts c ON c.id = d.contact_id
+         WHERE d.import_id = $1 ORDER BY d.id LIMIT 2000`,
+        [importId]
+      );
+      return r.rows;
+    },
+    // قرار المسؤول: action = 'update' (استبدال الاسم/المنصب بالجديد) أو 'ignore'
+    async resolveDups(importId, ids, action) {
+      const client = await pool.connect();
+      try {
+        await client.query('BEGIN');
+        const s = await client.query('SELECT status FROM imports WHERE id = $1 FOR UPDATE', [importId]);
+        if (!s.rowCount || !['pending', 'approved'].includes(s.rows[0].status)) { await client.query('ROLLBACK'); return null; }
+        const r = await pgResolveDups(client, importId, ids, action);
+        // استيراد معلّق لا يحوي أسماء ولا مكررات معلّقة: يُغلق كمعتمد
+        await client.query(
+          `UPDATE imports SET status = 'approved', decided_at = NOW()
+           WHERE id = $1 AND status = 'pending'
+             AND NOT EXISTS (SELECT 1 FROM contacts WHERE import_id = $1)
+             AND NOT EXISTS (SELECT 1 FROM import_dups WHERE import_id = $1 AND action = 'pending')`,
+          [importId]
+        );
+        await client.query('COMMIT');
+        return r;
+      } catch (e) { await client.query('ROLLBACK').catch(() => {}); throw e; }
+      finally { client.release(); }
+    },
+    async createBackup(kind) {
+      const r = await pool.query(
+        `SELECT c.name, c.role, c.phone, c.hidden FROM contacts c LEFT JOIN imports i ON i.id = c.import_id
+         WHERE c.import_id IS NULL OR i.status = 'approved' ORDER BY c.id`
+      );
+      if (!r.rows.length && kind === 'auto') return null;   // لا نسخة تلقائية فارغة (لا تُزاحم النسخ السليمة)
+      const ins = await pool.query(
+        'INSERT INTO backups (kind, count, data) VALUES ($1, $2, $3::jsonb) RETURNING id, kind, created_at, count',
+        [kind, r.rows.length, JSON.stringify(r.rows)]
+      );
+      await pool.query('DELETE FROM backups WHERE id NOT IN (SELECT id FROM backups ORDER BY id DESC LIMIT 20)');
+      return ins.rows[0];
+    },
+    async listBackups() {
+      return (await pool.query('SELECT id, kind, created_at, count FROM backups ORDER BY id DESC LIMIT 50')).rows;
+    },
+    async getBackup(id) {
+      const r = await pool.query('SELECT id, kind, created_at, count, data FROM backups WHERE id = $1', [id]);
+      return r.rows[0] || null;
+    },
+    async lastBackupAt() {
+      const r = await pool.query('SELECT MAX(created_at) AS t FROM backups');
+      return r.rows[0].t;
     },
     async importContacts(id) {
       const r = await pool.query('SELECT id, name, role, phone FROM contacts WHERE import_id = $1 ORDER BY id LIMIT 2000', [id]);
@@ -102,7 +218,8 @@ if (DATABASE_URL) {
         if (!s.rowCount || !['pending', 'approved'].includes(s.rows[0].status)) { await client.query('ROLLBACK'); return null; }
         const d = await client.query('DELETE FROM contacts WHERE import_id = $1 AND id = ANY($2::int[])', [id, ids]);
         const left = (await client.query('SELECT COUNT(*)::int AS n FROM contacts WHERE import_id = $1', [id])).rows[0].n;
-        if (left === 0) {
+        const dupsLeft = (await client.query("SELECT COUNT(*)::int AS n FROM import_dups WHERE import_id = $1 AND action IN ('pending','updated')", [id])).rows[0].n;
+        if (left === 0 && dupsLeft === 0) {
           await client.query("UPDATE imports SET status = CASE status WHEN 'pending' THEN 'rejected' ELSE 'reverted' END, decided_at = NOW() WHERE id = $1", [id]);
         }
         await client.query('COMMIT');
@@ -153,6 +270,9 @@ if (DATABASE_URL) {
         await client.query('BEGIN');
         const u = await client.query('UPDATE imports SET status=$3, decided_at=NOW() WHERE id=$1 AND status=$2 RETURNING id', [id, from, to]);
         if (!u.rowCount) { await client.query('ROLLBACK'); return null; }
+        // أعد الأسماء/المناصب التي حدّثها هذا الاستيراد إلى قيمها القديمة
+        await client.query("UPDATE contacts c SET name = d.old_name, role = d.old_role FROM import_dups d WHERE d.import_id = $1 AND d.action = 'updated' AND d.contact_id = c.id", [id]);
+        await client.query('DELETE FROM import_dups WHERE import_id = $1', [id]);
         const d = await client.query('DELETE FROM contacts WHERE import_id = $1', [id]);
         await client.query('COMMIT');
         return d.rowCount;
@@ -186,20 +306,47 @@ if (DATABASE_URL) {
   const dir = path.join(__dirname, 'data');
   const file = path.join(dir, 'contacts.json');
   const impFile = path.join(dir, 'imports.json');
+  const dupFile = path.join(dir, 'dups.json');
+  const bakFile = path.join(dir, 'backups.json');
   let rows = [];
   let imports = [];
+  let dupRows = [];
+  let backups = [];
   let nextId = 1;
   let nextImportId = 1;
+  let nextDupId = 1;
+  let nextBackupId = 1;
   const save = () => fs.writeFileSync(file, JSON.stringify(rows, null, 2));
   const saveImports = () => fs.writeFileSync(impFile, JSON.stringify(imports, null, 2));
+  const saveDups = () => fs.writeFileSync(dupFile, JSON.stringify(dupRows, null, 2));
+  const saveBackups = () => fs.writeFileSync(bakFile, JSON.stringify(backups));
   const impStatus = (id) => { const i = imports.find((x) => x.id === id); return i ? i.status : null; };
+  // تطبيق قرار المسؤول على أرقام مكررة (action: 'update' | 'ignore')
+  const fsResolveDups = (importId, ids, action) => {
+    const set = new Set(ids);
+    let updated = 0, ignored = 0;
+    dupRows.forEach((d) => {
+      if (d.import_id !== importId || !set.has(d.id) || d.action !== 'pending') return;
+      const c = action === 'update' ? rows.find((x) => x.id === d.contact_id) : null;
+      if (c) {
+        d.old_name = c.name; d.old_role = c.role;
+        c.name = d.new_name; if (d.new_role) c.role = d.new_role;
+        d.action = 'updated'; updated++;
+      } else { d.action = 'ignored'; ignored++; }
+    });
+    return { updated, ignored };
+  };
   store = {
     async init() {
       fs.mkdirSync(dir, { recursive: true });
       if (fs.existsSync(file)) rows = JSON.parse(fs.readFileSync(file, 'utf8') || '[]');
       if (fs.existsSync(impFile)) imports = JSON.parse(fs.readFileSync(impFile, 'utf8') || '[]');
+      if (fs.existsSync(dupFile)) dupRows = JSON.parse(fs.readFileSync(dupFile, 'utf8') || '[]');
+      if (fs.existsSync(bakFile)) backups = JSON.parse(fs.readFileSync(bakFile, 'utf8') || '[]');
       nextId = rows.reduce((m, r) => Math.max(m, r.id), 0) + 1;
       nextImportId = imports.reduce((m, r) => Math.max(m, r.id), 0) + 1;
+      nextDupId = dupRows.reduce((m, r) => Math.max(m, r.id), 0) + 1;
+      nextBackupId = backups.reduce((m, r) => Math.max(m, r.id), 0) + 1;
       console.log('تنبيه: DATABASE_URL غير موجود، يتم الحفظ في data/contacts.json (للتجربة المحلية فقط)');
     },
     async list(all = false) {
@@ -209,7 +356,7 @@ if (DATABASE_URL) {
         .filter((r) => !r.hidden && (r.import_id == null || impStatus(r.import_id) === 'approved'))
         .map(({ hidden, import_id, ...x }) => x);
     },
-    async addImport(meta, list) {
+    async addImport(meta, list, dups = [], applyUpdates = false) {
       const imp = {
         id: nextImportId++, source: meta.source, file_name: meta.fileName, status: meta.status,
         added: list.length, duplicates: meta.duplicates, invalid: meta.invalid,
@@ -217,12 +364,54 @@ if (DATABASE_URL) {
       };
       imports.push(imp);
       list.forEach((c) => rows.push({ id: nextId++, ...c, hidden: false, import_id: imp.id }));
-      save(); saveImports();
+      const mine = dups.map((d) => ({
+        id: nextDupId++, import_id: imp.id, contact_id: d.contactId, phone: d.phone, new_name: d.newName, new_role: d.newRole,
+        old_name: d.oldName, old_role: d.oldRole, action: 'pending',
+      }));
+      dupRows.push(...mine);
+      if (applyUpdates && mine.length) fsResolveDups(imp.id, mine.map((d) => d.id), 'update');
+      save(); saveImports(); if (mine.length) { saveDups(); }
       return imp;
     },
     async listImports() {
-      return imports.slice().reverse().slice(0, 200).map((i) => ({ ...i, remaining: rows.filter((r) => r.import_id === i.id).length }));
+      return imports.slice().reverse().slice(0, 200).map((i) => ({
+        ...i,
+        remaining: rows.filter((r) => r.import_id === i.id).length,
+        conflicts: dupRows.filter((d) => d.import_id === i.id && d.action === 'pending').length,
+        updated: dupRows.filter((d) => d.import_id === i.id && d.action === 'updated').length,
+      }));
     },
+    async listDups(importId) {
+      return dupRows.filter((d) => d.import_id === importId).slice(0, 2000).map((d) => {
+        const c = rows.find((x) => x.id === d.contact_id);
+        return { id: d.id, phone: d.phone, new_name: d.new_name, new_role: d.new_role, old_name: d.old_name, old_role: d.old_role, action: d.action, cur_name: c ? c.name : null, cur_role: c ? c.role : null };
+      });
+    },
+    async resolveDups(importId, ids, action) {
+      const i = imports.find((x) => x.id === importId);
+      if (!i || !['pending', 'approved'].includes(i.status)) return null;
+      const r = fsResolveDups(importId, ids, action);
+      // استيراد معلّق لا يحوي أسماء ولا مكررات معلّقة: يُغلق كمعتمد
+      if (i.status === 'pending' && !rows.some((x) => x.import_id === importId) && !dupRows.some((d) => d.import_id === importId && d.action === 'pending')) {
+        i.status = 'approved'; i.decided_at = new Date().toISOString(); saveImports();
+      }
+      saveDups(); save();
+      return r;
+    },
+    async createBackup(kind) {
+      const data = rows
+        .filter((r) => r.import_id == null || impStatus(r.import_id) === 'approved')
+        .map((r) => ({ name: r.name, role: r.role, phone: r.phone, hidden: !!r.hidden }));
+      if (!data.length && kind === 'auto') return null;
+      const b = { id: nextBackupId++, kind, created_at: new Date().toISOString(), count: data.length, data };
+      backups.push(b);
+      backups = backups.slice(-20);
+      saveBackups();
+      return { id: b.id, kind: b.kind, created_at: b.created_at, count: b.count };
+    },
+    async listBackups() { return backups.slice().reverse().map(({ id, kind, created_at, count }) => ({ id, kind, created_at, count })); },
+    async getBackup(id) { return backups.find((b) => b.id === id) || null; },
+    async lastBackupAt() { return backups.length ? backups[backups.length - 1].created_at : null; },
     async importContacts(id) {
       return rows.filter((r) => r.import_id === id).slice(0, 2000).map(({ id, name, role, phone }) => ({ id, name, role, phone }));
     },
@@ -234,7 +423,8 @@ if (DATABASE_URL) {
       const before = rows.length;
       rows = rows.filter((r) => !(r.import_id === id && set.has(r.id)));
       const left = rows.filter((r) => r.import_id === id).length;
-      if (left === 0) { i.status = i.status === 'pending' ? 'rejected' : 'reverted'; i.decided_at = new Date().toISOString(); }
+      const dupsLeft = dupRows.filter((d) => d.import_id === id && (d.action === 'pending' || d.action === 'updated')).length;
+      if (left === 0 && dupsLeft === 0) { i.status = i.status === 'pending' ? 'rejected' : 'reverted'; i.decided_at = new Date().toISOString(); }
       save(); saveImports();
       return { removed: before - rows.length, remaining: left };
     },
@@ -271,10 +461,16 @@ if (DATABASE_URL) {
     async undoImport(id, from, to) {
       const i = imports.find((x) => x.id === id);
       if (!i || i.status !== from) return null;
+      // أعد الأسماء/المناصب التي حدّثها هذا الاستيراد إلى قيمها القديمة
+      dupRows.filter((d) => d.import_id === id && d.action === 'updated').forEach((d) => {
+        const c = rows.find((x) => x.id === d.contact_id);
+        if (c) { c.name = d.old_name; c.role = d.old_role; }
+      });
+      dupRows = dupRows.filter((d) => d.import_id !== id);
       const before = rows.length;
       rows = rows.filter((r) => r.import_id !== id);
       i.status = to; i.decided_at = new Date().toISOString();
-      save(); saveImports();
+      save(); saveImports(); saveDups();
       return before - rows.length;
     },
     async setHidden(id, hidden) {
@@ -319,6 +515,14 @@ function limiter(max, windowMs) {
   };
 }
 
+// توحيد النص العربي للمقارنة فقط (همزات، تشكيل، مسافات)
+function arNorm(s) {
+  return String(s == null ? '' : s).toLowerCase()
+    .replace(/[ً-ٰٟـ]/g, '')
+    .replace(/[أإآ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه')
+    .replace(/\s+/g, ' ').trim();
+}
+
 // توحيد رقم الهاتف إلى الصيغة الدولية: +9647501234567 (الافتراضي العراق +964)
 function normalizePhone(raw) {
   let t = String(raw == null ? '' : raw)
@@ -338,7 +542,7 @@ app.disable('x-powered-by');
 const smallJson = express.json({ limit: '10kb' });
 const bigJson = express.json({ limit: '2mb' });
 // مسارات الاستيراد وحذف/اعتماد أسماء محددة تستقبل قوائم كبيرة فتستخدم المحلّل الكبير
-const BIG_BODY = /\/import$|\/contacts\/(delete|approve)$/;
+const BIG_BODY = /\/import$|\/contacts\/(delete|approve)$|\/dups\/resolve$/;
 app.use((req, res, next) => (BIG_BODY.test(req.path) ? next() : smallJson(req, res, next)));
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -489,26 +693,44 @@ function makeImport(max, source) {
     if (!Array.isArray(list) || !list.length) return res.status(400).json({ error: 'لا توجد جهات اتصال للاستيراد' });
     if (list.length > max) return res.status(413).json({ error: 'الحد الأقصى ' + max + ' جهة اتصال في المرة الواحدة' });
     try {
-      const seen = new Set((await store.list(true)).map((c) => normalizePhone(c.phone) || c.phone));
+      // الأرقام الموجودة (كل جهة تُحسب مرة): تُستعمل لاكتشاف المكرر ومقارنة الاسم
+      const byPhone = new Map();
+      for (const c of await store.list(true)) { const k = normalizePhone(c.phone) || c.phone; if (!byPhone.has(k)) byPhone.set(k, c); }
+      const seenInFile = new Set();
       let duplicates = 0, invalid = 0;
-      const fresh = [];
+      const fresh = [], dups = [];
       for (const it of list) {
         const name = cleanField(it && it.name, 80);
         const role = cleanField(it && it.role, 80);
         const phone = normalizePhone(cleanField(it && it.phone, 30));
         if (!name || !phone) { invalid++; continue; }
-        if (seen.has(phone)) { duplicates++; continue; }
-        seen.add(phone);
+        if (seenInFile.has(phone)) { duplicates++; continue; }   // مكرر داخل الملف نفسه
+        seenInFile.add(phone);
+        const ex = byPhone.get(phone);
+        if (ex) {
+          duplicates++;
+          // رقم موجود باسم/منصب مختلف: يُسجَّل للمراجعة (تحديث أو تجاهل). ما بانتظار الموافقة يُعدّ مكررًا فقط
+          if (!ex.pending && (arNorm(ex.name) !== arNorm(name) || (role && arNorm(ex.role) !== arNorm(role)))) {
+            dups.push({ contactId: ex.id, phone, newName: name, newRole: role, oldName: ex.name, oldRole: ex.role || '' });
+          }
+          continue;
+        }
         fresh.push({ name, role, phone });
       }
       const status = source === 'admin' ? 'approved' : 'pending';
+      // الزائر لا يستطيع تعديل أسماء موجودة: التحديث التلقائي للمسؤول فقط وبطلب صريح
+      const applyUpdates = source === 'admin' && !!(req.body && req.body.updateExisting) && dups.length > 0;
       let importId = null;
-      if (fresh.length) {
-        const imp = await store.addImport({ source, fileName, status, duplicates, invalid }, fresh);
+      if (fresh.length || dups.length) {
+        const imp = await store.addImport({ source, fileName, status, duplicates, invalid }, fresh, dups, applyUpdates);
         importId = imp.id;
         broadcast();
       }
-      res.json({ added: fresh.length, duplicates, invalid, importId, pending: fresh.length > 0 && status === 'pending' });
+      res.json({
+        added: fresh.length, duplicates, invalid, importId,
+        conflicts: applyUpdates ? 0 : dups.length, updated: applyUpdates ? dups.length : 0,
+        pending: fresh.length > 0 && status === 'pending',
+      });
     } catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
   };
 }
@@ -521,6 +743,7 @@ app.post('/api/admin/contacts/import', adminAuth, bigJson, makeImport(10000, 'ad
 const importView = (i) => ({
   id: i.id, source: i.source, fileName: i.file_name, status: i.status,
   added: i.added, duplicates: i.duplicates, invalid: i.invalid, remaining: i.remaining,
+  conflicts: i.conflicts || 0, updated: i.updated || 0,
   createdAt: i.created_at, decidedAt: i.decided_at,
 });
 
@@ -628,6 +851,100 @@ app.post('/api/admin/imports/:id/revert', adminAuth, async (req, res) => {
   } catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
 });
 
+/* ---------- الأرقام المكررة: مراجعة وقرار (تحديث الاسم والمنصب أو تجاهل) ---------- */
+app.get('/api/admin/imports/:id/dups', adminAuth, async (req, res) => {
+  const id = idOf(req);
+  if (id === null) return res.status(400).json({ error: 'معرّف غير صالح' });
+  try { res.json(await store.listDups(id)); }
+  catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
+});
+
+// body: { action: 'update' | 'ignore', ids: [..] } أو { action, all: true } لكل المعلّق
+app.post('/api/admin/imports/:id/dups/resolve', adminAuth, bigJson, async (req, res) => {
+  const id = idOf(req), action = req.body && req.body.action;
+  if (id === null) return res.status(400).json({ error: 'معرّف غير صالح' });
+  if (!['update', 'ignore'].includes(action)) return res.status(400).json({ error: 'إجراء غير صالح' });
+  try {
+    const imp = await store.getImport(id);
+    if (!imp) return res.status(404).json({ error: 'عملية الاستيراد غير موجودة' });
+    if (!['pending', 'approved'].includes(imp.status)) return res.status(409).json({ error: 'لا يمكن تعديل هذه العملية' });
+    let ids = idList(req.body.ids);
+    if (req.body.all) ids = (await store.listDups(id)).filter((d) => d.action === 'pending').map((d) => d.id);
+    if (!ids.length) return res.status(400).json({ error: 'لا توجد أرقام للمعالجة' });
+    const r = await store.resolveDups(id, ids, action);
+    if (r === null) return res.status(409).json({ error: 'لا يمكن تعديل هذه العملية' });
+    if (r.updated) broadcast();
+    res.json(r);
+  } catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
+});
+
+/* ---------- النسخ الاحتياطي ---------- */
+// نسخة تلقائية كل 24 ساعة (آخر 20 نسخة محفوظة) + نسخة يدوية من اللوحة
+async function autoBackup() {
+  try {
+    const t = await store.lastBackupAt();
+    if (t && Date.now() - new Date(t).getTime() < 23 * 3600 * 1000) return;
+    const b = await store.createBackup('auto');
+    if (b) console.log('نسخة احتياطية تلقائية: ' + b.count + ' جهة');
+  } catch (e) { console.error('فشل النسخ الاحتياطي:', e.message); }
+}
+
+app.get('/api/admin/backups', adminAuth, async (req, res) => {
+  try { res.json(await store.listBackups()); }
+  catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
+});
+
+app.post('/api/admin/backups', adminAuth, limiter(30, 60 * 60 * 1000), async (req, res) => {
+  try { res.status(201).json(await store.createBackup('manual')); }
+  catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
+});
+
+// تنزيل النسخة كملف CSV يفتح في Excel بالعربية
+const csvCell = (v) => {
+  let s = String(v == null ? '' : v);
+  if (/^[=+\-@\t\r]/.test(s)) s = (/^\+\d+$/.test(s) ? '\t' : "'") + s;   // الأرقام الدولية نصًّا، وغيرها يُحمى من حقن الصيغ
+  return '"' + s.replace(/"/g, '""') + '"';
+};
+app.get('/api/admin/backups/:id/download', adminAuth, async (req, res) => {
+  const id = idOf(req);
+  if (id === null) return res.status(400).json({ error: 'معرّف غير صالح' });
+  try {
+    const b = await store.getBackup(id);
+    if (!b) return res.status(404).json({ error: 'النسخة غير موجودة' });
+    const lines = ['الاسم,المنصب,الرقم,مخفي'].concat(
+      (b.data || []).map((c) => [csvCell(c.name), csvCell(c.role), csvCell(c.phone), csvCell(c.hidden ? 'نعم' : 'لا')].join(','))
+    );
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="backup-' + id + '.csv"');
+    res.send('﻿' + lines.join('\r\n'));
+  } catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
+});
+
+// استعادة الأسماء المفقودة فقط: تُضاف الأرقام غير الموجودة حاليًا كعملية استيراد معتمدة (قابلة للتراجع)
+app.post('/api/admin/backups/:id/restore', adminAuth, limiter(10, 60 * 60 * 1000), async (req, res) => {
+  const id = idOf(req);
+  if (id === null) return res.status(400).json({ error: 'معرّف غير صالح' });
+  try {
+    const b = await store.getBackup(id);
+    if (!b) return res.status(404).json({ error: 'النسخة غير موجودة' });
+    const have = new Set((await store.list(true)).map((c) => normalizePhone(c.phone) || c.phone));
+    const missing = [];
+    for (const c of b.data || []) {
+      const phone = normalizePhone(c.phone);
+      if (!phone || have.has(phone)) continue;
+      have.add(phone);
+      missing.push({ name: cleanField(c.name, 80), role: cleanField(c.role, 80), phone });
+    }
+    if (!missing.length) return res.json({ restored: 0, existing: (b.data || []).length });
+    const imp = await store.addImport(
+      { source: 'restore', fileName: 'استعادة من نسخة #' + id, status: 'approved', duplicates: (b.data || []).length - missing.length, invalid: 0 },
+      missing
+    );
+    broadcast();
+    res.json({ restored: missing.length, existing: (b.data || []).length - missing.length, importId: imp.id });
+  } catch (e) { console.error(e); res.status(500).json({ error: 'خطأ في الخادم' }); }
+});
+
 app.use((err, req, res, next) => {
   if (err && err.type === 'entity.too.large') return res.status(413).json({ error: 'حجم البيانات كبير جدًا' });
   if (err && err.type === 'entity.parse.failed') return res.status(400).json({ error: 'طلب غير صالح' });
@@ -636,5 +953,9 @@ app.use((err, req, res, next) => {
 });
 
 store.init()
-  .then(() => app.listen(PORT, () => console.log('يعمل على المنفذ ' + PORT)))
+  .then(() => app.listen(PORT, () => {
+    console.log('يعمل على المنفذ ' + PORT);
+    setTimeout(autoBackup, 20000).unref();              // بعد الإقلاع بقليل
+    setInterval(autoBackup, 3600 * 1000).unref();       // ثم فحص كل ساعة
+  }))
   .catch((e) => { console.error('فشل التهيئة:', e); process.exit(1); });
